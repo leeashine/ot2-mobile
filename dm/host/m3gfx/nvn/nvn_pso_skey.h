@@ -5,27 +5,19 @@
 #include "nvn_obj.h"
 
 typedef struct {
-    const void *vs, *fs; uint32_t cfmt[8], dfmt, sfmt, samples, blend_en, chmask, a2c; blend_st blend[8];
+    const void *vs, *fs; uint32_t cfmt[8], dfmt, sfmt, samples, blend_en, chmask, a2c, rast; blend_st blend[8];
     va_st attr[16]; vs_st stream[16];
-    uint8_t lmap[8]; const void *fsfn;
 } pso_key;
 
-typedef struct {
-    uint8_t kind, fbmask;
-    int8_t fx[32];
-} pso_fz_desc;
 
-typedef struct { char vs[24], fs[24]; uint8_t vs_stage, fs_stage, merged, fz; pso_fz_desc fz_desc; pso_key k; } pso_skey;
+typedef struct { char vs[24], fs[24]; uint8_t vs_stage, fs_stage; pso_key k; } pso_skey;
 
-static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
+static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
-    out->k.vs = out->k.fs = out->k.fsfn = NULL;
+    out->k.vs = out->k.fs = NULL;
     if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
-    if (fs) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
-    out->merged = merged != 0;
-    out->fz = k->fsfn != NULL;
-    if (fz) memcpy(&out->fz_desc, fz, sizeof out->fz_desc);
+    if (fs && !k->rast) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
 }
 
 static inline void pso_skey_hex(const pso_skey *key, char *out) {

@@ -12,9 +12,17 @@ int main(void) { @autoreleasepool {
     assert(first && first->nstage == 2);
     for (int i = 0; i < 10000; i++) {
         prog_t relocated[2] = {source[0], source[1]};
+        uint8_t relocated_control[2][0x880], relocated_code[2][32];
+        memcpy(relocated_control, control, sizeof relocated_control);
+        memcpy(relocated_code, code, sizeof relocated_code);
+        for (int s = 0; s < 2; s++)
+            relocated[s].sd[0] = (NVNshaderData){.data = (uintptr_t)relocated_code[s], .control = relocated_control[s]};
         relocated[0].serial = 100 + i * 2; relocated[1].serial = 101 + i * 2;
         binding[0].program = &relocated[0]; binding[4].program = &relocated[1];
         assert(program_binding_compose(binding) == first && "identical shaders must not retain a new composite for every source lifetime");
+        const prog_t *again = program_binding_compose(binding);
+        assert(again == first && again->sd[0].data == (uintptr_t)relocated_code[0] &&
+               again->sd[0].control == relocated_control[0]);
     }
     binding[0].program = &source[0]; binding[4].program = &source[1];
     source[1].serial++; code[1][1] = 3;

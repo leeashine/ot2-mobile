@@ -195,6 +195,43 @@ class SimulatorShaderInputsTests(unittest.TestCase):
             (device / 'inputs.tsv').write_text('game\tfixture\ninputs\tother\n')
             self.assertRaisesRegex(ValueError, 'inputs differ', sim_metal.shader_inputs, mac, device, output)
 
+    def test_fixed_slot_direct_entries_keep_original_binding_identity(self):
+        source = '''struct Params { float4 color; };
+struct spvDescriptorSetBuffer0
+{
+    constant Params* fp_c3 [[id(2)]];
+    texture2d<float> fp_t [[id(4)]];
+    sampler fp_tSmplr [[id(7)]];
+};
+fragment float4 main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    return spvDescriptorSet0.fp_c3->color *
+           spvDescriptorSet0.fp_t.sample(spvDescriptorSet0.fp_tSmplr, float2(0.5));
+}
+'''
+        reflection = {'route': 'B', 'stage': 'ps', 'entry': 'main0', 'bindings': [
+            {'kind': 'cbuf', 'arg_id': 2, 'msl_name': 'fp_c3', 'msl_type': 'constant Params*'},
+            {'kind': 'tex', 'arg_id': 4, 'msl_name': 'fp_t', 'msl_type': 'texture2d<float>'},
+            {'kind': 'samp_tex', 'arg_id': 7, 'msl_name': 'fp_tSmplr', 'msl_type': 'sampler'},
+        ]}
+        result = sim_metal.direct_binding_source(source, reflection)
+        self.assertTrue(result.startswith(source))
+        variant = result[len(source):]
+        self.assertIn('main0_sim_direct(', variant)
+        self.assertIn('constant Params* dm_sim_arg_2 [[buffer(2)]]', variant)
+        self.assertIn('texture2d<float> dm_sim_arg_4 [[texture(4)]]', variant)
+        self.assertIn('sampler dm_sim_arg_7 [[sampler(7)]]', variant)
+        self.assertIn('dm_sim_arg_4.sample(dm_sim_arg_7', variant)
+        self.assertNotIn('spvDescriptorSet0', variant)
+        # Reject layouts that cannot be reproduced by fixed Metal bindings.
+        unsupported = dict(reflection, bindings=[dict(b, kind='img') if b['arg_id'] == 4 else b
+                                                 for b in reflection['bindings']])
+        self.assertIsNone(sim_metal.direct_binding_source(source, unsupported))
+        self.assertIsNone(sim_metal.direct_binding_source(
+            source.replace('[[id(4)]]', '[[id(5)]]'), reflection))
+        self.assertIsNone(sim_metal.direct_binding_source(
+            source.replace('spvDescriptorSet0.fp_c3->color', 'helper(spvDescriptorSet0)'), reflection))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -95,16 +95,26 @@ typedef struct {
 } win_t;   // ticket[i]: translation-queue job number of image i's most recent present
 FITS(win_t, NVNwindow);
 
-// 命令缓冲：命令写进游戏给的命令内存（AddCommandMemory），句柄 = 段首地址；用完回调游戏补内存
-// Command buffer: commands are written into the command memory given by the game (AddCommandMemory), handle = segment start address; when it runs out, the game is called back for more memory
+// Command records live in game-supplied command memory. Control memory contains the
+// recording's 8-byte piece list, whose first entry is the public command handle.
 typedef struct {
     uint32_t magic, recording;
-    uint8_t *cur, *end;                  // 当前命令内存段的写指针 / 段尾 | Write pointer / end of current command-memory segment
-    uint8_t *begin;                      // 本次录制的 BEGIN 记录 | BEGIN record of this recording
+    uint8_t *cur;
+    uint64_t nvn_flag10;                 // +0x10 belongs to the game's inlined NVN code
+    uint8_t *end, *begin;
     PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb; void *cb_data;
     NVNdevice *dev;
-    uint64_t command_mem_size;
+    uint64_t used;
+    int64_t copy_row, copy_image;
+    size_t cmd_size;
+    uint8_t *ctl_mem;
+    uint32_t ctl_size, ctl_used;
+    uint64_t ctl_q[2];
+    uint8_t *ctl_list, *chunk;
+    uint32_t rec_id, own_back;
+    uint8_t cmd_cb_enabled, ctl_cb_enabled;
 } cmd_t;                                                                                     FITS(cmd_t, NVNcommandBuffer);
+_Static_assert(sizeof(cmd_t) <= 0xA0 && offsetof(cmd_t, nvn_flag10) == 0x10, "cmd_t NVN ABI");
 
 // ---------- 状态对象（默认值按 NVN / GL 默认） ----------
 // ---------- State objects (defaults follow the NVN / GL defaults) ----------
@@ -127,15 +137,102 @@ typedef struct { uint32_t stride, divisor; } vs_st;                             
 typedef struct { uint32_t op, size; } op_hdr;
 enum { NVN_COMBINED_TEX_SLOTS = 41, NVN_SEP_TEX_SLOT0 = 128, NVN_TEX_SLOTS = 256 };
 enum {
-    OP_END, OP_JUMP, OP_BEGIN, OP_CALL,
-    OP_SIGNAL_EVENT, OP_REPORT_COUNTER, OP_COPY_B2B, OP_UPDATE_UB,                 // CPU 可见副作用 | CPU-visible side effects
+    OP_RESERVED_0, OP_RESERVED_1, OP_RESERVED_2, OP_RESERVED_3,
+    OP_SIGNAL_EVENT, OP_REPORT_COUNTER, OP_COPY_B2B, OP_UPDATE_UB,                 // CPU-visible side effects
     OP_SET_RT, OP_CLEAR_COLOR, OP_CLEAR_DS, OP_VIEWPORTS, OP_SCISSOR, OP_DEPTH_RANGE,
     OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
     OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_COPY_IMAGE_STRIDE,
-    OP_CLEAR_BUFFER, OP_FENCE_SYNC, OP_DEPTH_CLAMP, OP_COUNT_
+    OP_CLEAR_BUFFER, OP_FENCE_SYNC, OP_DEPTH_CLAMP, OP_RAST_DISCARD, OP_COUNT_
 };
+// Control-list wire format. Command memory contains records only; recording ends,
+// segment links, and calls are represented by these entries in control memory.
+enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+#define CTL_LAST (UINT64_C(1) << 61)
+#define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
+#define CTL_CHUNK_MAX (CTL_ONE - 8)
+static inline uint64_t ctl_e(unsigned kind, const void *addr, uint64_t len) {
+    return (uint64_t)kind << 62 | (len >> 3) << 44 | (uint64_t)(uintptr_t)addr >> 3;
+}
+static inline unsigned ctl_kind(uint64_t e) { return (unsigned)(e >> 62); }
+static inline const uint8_t *ctl_addr(uint64_t e) {
+    return (const uint8_t *)(uintptr_t)((e & ((UINT64_C(1) << 44) - 1)) << 3);
+}
+static inline uint64_t ctl_len(uint64_t e) { return (e >> 44 & ((UINT64_C(1) << 17) - 1)) << 3; }
+static inline size_t ctl_chunk_bytes(uint64_t e) {
+    uint64_t n = ctl_len(e);
+    if (n == CTL_ONE) { op_hdr h; memcpy(&h, ctl_addr(e), sizeof h); n = h.size; }
+    return (size_t)n;
+}
+
+// Zero-copy bounded record cursor. A copied cursor is independent and can be
+// used for lookahead. record points to the complete record; payload starts at +8.
+typedef struct {
+    const uint8_t *control, *record;
+    size_t remaining;
+    uint32_t controls, links;
+    uint8_t done, bad, one;
+} nvn_cmd_cursor;
+static inline nvn_cmd_cursor nvn_cmd_begin(const void *handle) {
+    nvn_cmd_cursor c = {0};
+    c.control = handle;
+    if (!handle || ((uintptr_t)handle & 7)) c.bad = 1;
+    return c;
+}
+static inline int nvn_cmd_next(nvn_cmd_cursor *c, const uint8_t **record, op_hdr *header) {
+    if (!c || !record || !header || c->bad) return -1;
+    for (;;) {
+        if (c->record) {
+            const uint8_t *p = c->record;
+            size_t rem = c->remaining;
+            if (!c->one && rem == 0) { c->record = NULL; continue; }
+            if (!c->one && rem < sizeof *header) { c->bad = 1; return -1; }
+            memcpy(header, p, sizeof *header);
+            if (header->op < OP_SIGNAL_EVENT || header->op >= OP_COUNT_ ||
+                header->size < sizeof *header || (header->size & 7) ||
+                header->size > UINTPTR_MAX - (uintptr_t)p ||
+                (!c->one && header->size > rem)) {
+                c->bad = 1;
+                return -1;
+            }
+            c->record = c->one ? NULL : p + header->size;
+            c->remaining = c->one ? 0 : rem - header->size;
+            c->one = 0;
+            *record = p;
+            return 1;
+        }
+        if (c->done) return 0;
+        if (!c->control || ++c->controls > 4000000u) { c->bad = 1; return -1; }
+        uint64_t e;
+        memcpy(&e, c->control, sizeof e);
+        if (ctl_kind(e) == CTL_LINK) {
+            const uint8_t *next = ctl_addr(e);
+            if ((e & CTL_LAST) || ctl_len(e) || !next || ((uintptr_t)next & 7) ||
+                ++c->links > 1024u) {
+                c->bad = 1;
+                return -1;
+            }
+            c->control = next;
+            continue;
+        }
+        if (ctl_kind(e) != CTL_CHUNK) { c->bad = 1; return -1; }
+        c->control += 8;
+        c->done = (e & CTL_LAST) != 0;
+        c->links = 0;
+        c->record = ctl_addr(e);
+        c->remaining = (size_t)ctl_len(e);
+        c->one = c->remaining == CTL_ONE;
+        if ((!c->record && c->remaining) || ((uintptr_t)c->record & 7)) {
+            c->bad = 1;
+            return -1;
+        }
+        if (!c->remaining) {
+            c->record = NULL;
+            if (c->done) return 0;
+        }
+    }
+}
 // 载荷（紧跟 op_hdr）。贴图 / 程序指针都指向录制时按序号留下的不可变副本（snap_tex / snap_prog），游戏之后改写或重建对象不影响已录的命令
 // Payload (right after op_hdr). Texture / program pointers point to the immutable snapshots kept by serial at record time (snap_tex / snap_prog); later rewrites or rebuilds of the object by the game do not affect recorded commands
 typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;
@@ -185,8 +282,6 @@ void mtl_set_tex_pool_n(int n);                            // 贴图描述符池
 void mtl_set_frame(uint64_t f);
 void mtl_ub_present(double iv_ms);   // 同进程交替测量（DM_NVN_UB）：出图线程每帧报实际上屏间隔 | Same-process alternating measurement (DM_NVN_UB): the present thread reports the actual present interval every frame
 double mtl_gpu_ms(uint64_t f);
-void mtl_sub_index(const uint64_t *h, int n);   // 提交开始：按回放顺序建写回前瞻索引（nvn_mtl.m） | Start of submission: build the store lookahead index in replay order (nvn_mtl.m)
-void xv_test_counts(int *dc, int *viol);
 int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);   // 该帧最早 GPUStart / 最晚 GPUEnd（mach 绝对时间 ns）；未全部完成或无 GPU 时间返回 0 | The frame's earliest GPUStart / latest GPUEnd (mach absolute time, ns); returns 0 if not all complete or there is no GPU time
 void mtl_stats(uint64_t *passes, uint64_t *draws);
 void mtl_args_stats(uint64_t *enc, uint64_t *reuse);
@@ -194,7 +289,6 @@ void mtl_use_stats(uint64_t *call, uint64_t *skip);
 uint64_t mtl_ds_omit(void);   // 前瞻证明不用深度模板、未挂深度附件的通道累计数 | Cumulative number of passes with no depth attachment because the lookahead proved depth-stencil unused
 uint64_t mtl_drawable_ns_take(void);   // 取走并清零：出图里等 nextDrawable 的累计 ns   // useResource 实发 / 同编码器去重跳过累计次数   // 参数缓冲新编 / 复用累计次数 | Take and zero: cumulative ns spent waiting for nextDrawable in present   // Cumulative useResource calls actually issued / skipped by same-encoder dedup   // Cumulative argument buffer new-encode / reuse counts
 void mtl_bw(uint64_t *load, uint64_t *store, uint64_t *full_rw_passes);   // 附件读入 / 写出累计字节、全量读写通道累计数 | Cumulative attachment load / store bytes, cumulative number of full load-store passes
-uint64_t mtl_udc_saved_bytes(void);                                      // DM_NVN_UNWRITTEN_DC 实际省下的写回字节 | Write-back bytes actually saved by DM_NVN_UNWRITTEN_DC
 int mtl_has_window(void);
 int mtl_warm_wait(int timeout_ms);
 int mtl_link_active(void);

@@ -114,12 +114,14 @@ static void h_nvnDeviceSetAutomaticCheckpointsMask(NVNdevice *, uint32_t);
 static int h_nvnProgramGetSubtileSize(const NVNprogram *);
 static void h_nvnCommandBufferOverrideSubtileSize(NVNcommandBuffer *, int);
 static ptrdiff_t h_nvnTextureBuilderGetViewOffset(const NVNtextureBuilder *, const NVNtextureView *);
+static void h_nvnCommandBufferSetControlMemoryCallbackEnabled(NVNcommandBuffer *, uint32_t);
 typedef struct { const char *name; void *fn; } nvn_extra_proc;
 static const nvn_extra_proc nvn_extra_procs[] = {
     {"nvnDeviceSetAutomaticCheckpointsMask", (void *)h_nvnDeviceSetAutomaticCheckpointsMask},
     {"nvnProgramGetSubtileSize", (void *)h_nvnProgramGetSubtileSize},
     {"nvnCommandBufferOverrideSubtileSize", (void *)h_nvnCommandBufferOverrideSubtileSize},
     {"nvnTextureBuilderGetViewOffset", (void *)h_nvnTextureBuilderGetViewOffset},
+    {"nvnCommandBufferSetControlMemoryCallbackEnabled", (void *)h_nvnCommandBufferSetControlMemoryCallbackEnabled},
 };
 static int g_log;
 static int g_bindtrace;
@@ -152,7 +154,7 @@ static void *nvn_lookup(const char *name) {
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
     for (unsigned i = 0; i < sizeof nvn_extra_procs / sizeof *nvn_extra_procs; i++)
         if (!strcmp(nvn_extra_procs[i].name, name)) {
-            LOG("[nvn] optional proc %s uses a conservative default stub", name);
+            LOG("[nvn] optional proc %s uses a local compatibility implementation", name);
             return nvn_extra_procs[i].fn;
         }
     LOG("【红】NVN 取址未知名字：%s", name ? name : "(null)");
@@ -1257,125 +1259,246 @@ NVN(nvnQueueFinish, void, NVNqueue *q) {
     nvn_sync_trace_end("nvnQueueFinish", t, "complete", 0);
 }
 
-// ---------- 命令缓冲：录进游戏的命令内存，提交时执行 CPU 可见副作用 ----------
-// ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
+// ---------- Command buffer: records in command memory, piece lists in control memory ----------
 #define CB(c) ((cmd_t *)(c))
-#define OP_RESERVE 24                             // 段尾永远留够一条 JUMP / END | Always keep enough room at the segment end for one JUMP / END
 
 NVN(nvnCommandBufferInitialize, NVNboolean, NVNcommandBuffer *c, NVNdevice *d) {
-    memset(c, 0, sizeof(cmd_t)); CB(c)->magic = MAGIC('C', 'M', 'D', 'B'); CB(c)->dev = d; return 1;
+    memset(c, 0, sizeof(cmd_t));
+    CB(c)->magic = MAGIC('C', 'M', 'D', 'B');
+    CB(c)->dev = d;
+    CB(c)->cmd_cb_enabled = CB(c)->ctl_cb_enabled = 1;
+    return 1;
 }
 NVN(nvnCommandBufferFinalize, void, NVNcommandBuffer *c) { CB(c)->magic = 0; }
 NVN(nvnCommandBufferSetMemoryCallback, void, NVNcommandBuffer *c, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb) { CB(c)->cb = cb; }
 NVN(nvnCommandBufferSetMemoryCallbackData, void, NVNcommandBuffer *c, void *d) { CB(c)->cb_data = d; }
 static uint8_t *align8(uint8_t *p) { return (uint8_t *)(((uintptr_t)p + 7) & ~(uintptr_t)7); }
-// 诊断 DM_NVN_CMDSTAT=1：每 300 帧记一行命令录制的用量——每帧录了多少字节 / 多少条、游戏每次给多大一段命令内存、每帧补内存回调几次、宿主补段几次、
-// 各类命令的条数与字节（找「我们的记录比真机命令大多少」）。只计数，不改录制 / 回放
-// Diagnostic DM_NVN_CMDSTAT=1: every 300 frames log one line of command recording usage -- how many bytes / records were recorded per frame, how large a command memory segment the game gives each time, how many out-of-memory callbacks per frame, how many host-supplied segments,
-// and the count and bytes of each command type (to find "how much larger our records are than real-device commands"). Counts only; does not change recording / replay
+
 static struct { int on; uint64_t bytes, recs, grants, grant_bytes, grant_min, grant_max, cbs, hostseg, op_n[64], op_b[64], frame0, waste; } g_cs = { .on = -1 };
 static pthread_mutex_t g_cs_mu = PTHREAD_MUTEX_INITIALIZER;
 uint64_t dm_nvn_frame_count(void);
 static int cs_on(void) { if (g_cs.on < 0) g_cs.on = getenv("DM_NVN_CMDSTAT") != NULL; return g_cs.on; }
 static void cs_op(uint32_t op, uint32_t size) { if (!cs_on() || op >= 64) return; pthread_mutex_lock(&g_cs_mu); g_cs.op_n[op]++; g_cs.op_b[op] += size; pthread_mutex_unlock(&g_cs_mu); }
-static void cs_dump(void) {   // 每帧调一次（出图处） | Called once per frame (at present)
+static void cs_dump(void) {
     if (!cs_on()) return; uint64_t f = dm_nvn_frame_count(); if (f - g_cs.frame0 < 300) return;
     pthread_mutex_lock(&g_cs_mu); double n = (double)(f - g_cs.frame0); char top[700]; int k = 0; uint8_t used[64] = {0};
     for (int r = 0; r < 8; r++) { int bi = -1; for (int i = 0; i < 64; i++) if (!used[i] && g_cs.op_b[i] && (bi < 0 || g_cs.op_b[i] > g_cs.op_b[bi])) bi = i; if (bi < 0) break; used[bi] = 1;
-        k += snprintf(top + k, sizeof top - k, " 命令%d：%.0f 条×%.0f 字节=%.1f KB；", bi, g_cs.op_n[bi] / n, (double)g_cs.op_b[bi] / (double)g_cs.op_n[bi], g_cs.op_b[bi] / n / 1024.0); }
-    LOG("[nvn] 命令内存 至帧 %llu：每帧录 %.1f KB / %.0f 条；游戏给段 每帧 %.2f 次，每段 均 %.1f KB（最小 %.1f / 最大 %.1f）；补内存回调 每帧 %.2f 次；宿主补段 每帧 %.3f 次；换段丢弃的段尾 每帧 %.1f KB｜每帧%s",
+        k += snprintf(top + k, sizeof top - k, " op %d: %.0f x %.0f bytes = %.1f KB;", bi, g_cs.op_n[bi] / n, (double)g_cs.op_b[bi] / (double)g_cs.op_n[bi], g_cs.op_b[bi] / n / 1024.0); }
+    LOG("[nvn] command memory through frame %llu: %.1f KB / %.0f records per frame; %.2f game segments per frame, mean %.1f KB (min %.1f / max %.1f); %.2f callbacks; %.3f host segments; %.1f KB discarded tails |%s",
         (unsigned long long)f, g_cs.bytes / n / 1024.0, g_cs.recs / n, g_cs.grants / n, g_cs.grants ? g_cs.grant_bytes / (double)g_cs.grants / 1024.0 : 0, g_cs.grant_min / 1024.0, g_cs.grant_max / 1024.0, g_cs.cbs / n, g_cs.hostseg / n, g_cs.waste / n / 1024.0, top);
     int on = g_cs.on; memset(&g_cs, 0, sizeof g_cs); g_cs.on = on; g_cs.frame0 = f; pthread_mutex_unlock(&g_cs_mu);
 }
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) cs_op(op, size); }
-// 新段：录制中则在旧段尾写 JUMP 接上
-// New segment: if recording is in progress, write a JUMP at the end of the old segment to link it
+static void ctl_chunk_close(cmd_t *o);
+static uint8_t *cmd_own(const cmd_t *o) { return o->own_back ? o->end - o->own_back : NULL; }
+static void cmd_own_at(cmd_t *o, uint8_t *p) {
+    if (!o->own_back && p < o->end && (uint64_t)(o->end - p) <= UINT32_MAX) o->own_back = (uint32_t)(o->end - p);
+}
 static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
     uint8_t *start = align8(mem), *end = mem + n;
-    if (o->recording && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8); }
-    o->cur = start; o->end = end;
+    if (o->recording == 1 && o->cur && cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); }
+    if (o->recording) ctl_chunk_close(o);
+    o->cur = start <= end ? start : end; o->end = end; o->own_back = 0;
 }
-// 游戏自己的命令内存用完时的宿主补段：游戏的补内存回调在它那块命令内存池分不出来时，会拿空池（p = NULL、n = 0）调 AddCommandMemory
-//（88 级法师档开高级属性页：一帧里列表项很多，原实现在这里读 NULL+8 段错误）。我们的记录比真机 NVN 的命令大，游戏按真机用量留的预算不一定够，
-// 所以这不是游戏的错误状态而是我们要兜住的：给一段宿主内存接着录。段在提交时就地回放，留 8 帧后回收（提交在录制之后同帧或下一帧）。
-// Host-supplied segment when the game's own command memory runs out: when the game's out-of-memory callback cannot allocate from its command memory pool, it calls AddCommandMemory with an empty pool (p = NULL, n = 0)
-// (opening the advanced stats page on the level 88 sorceress save: many list items in one frame, and the original implementation segfaulted here reading NULL+8). Our records are larger than real-device NVN commands, so the budget the game reserved for real-device usage is not necessarily enough,
-// so this is not an error state of the game but something we must catch: provide a segment of host memory to keep recording. The segment is replayed in place at submit and reclaimed after being kept for 8 frames (submit is in the same frame as recording or the next one).
-#define HOSTSEG_SZ (1u << 20)
-#define HOSTSEG_MAX 64
-uint64_t dm_nvn_frame_count(void);
-static struct { uint8_t *mem; uint64_t frame; int busy; } g_hostseg[HOSTSEG_MAX];
+
+#define HOSTSEG_SZ (256u << 10)
+#define HOSTSEG_SMALL (4u << 10)
+#define HOSTSEG_CAP (1u << 30)
+typedef struct { uint8_t *mem; size_t n; int busy; uintptr_t org_lo, org_hi; uint32_t rec_id; } hostseg_t;
+static hostseg_t *g_hostseg; static size_t g_nhostseg, g_caphostseg; static uint64_t g_hostseg_bytes;
+static _Atomic int g_hostseg_held;
+static _Atomic uint32_t g_rec_serial;
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *hostseg_take(void) {
-    static unsigned total; uint64_t f = dm_nvn_frame_count(); uint8_t *m = NULL;
+static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
+    if (empty_pool) return want && want <= HOSTSEG_SMALL && !o->recording ? HOSTSEG_SMALL : HOSTSEG_SZ;
+    return want > HOSTSEG_SZ ? (want + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;
+}
+static uint8_t *hostseg_take(cmd_t *o, size_t n) {
+    static unsigned total; uint8_t *m = NULL; uintptr_t lo = 0, hi = 0, cur = o ? (uintptr_t)o->cur : 0;
+    if (o && o->recording) ctl_chunk_close(o);
     pthread_mutex_lock(&g_hostseg_mu);
-    for (int i = 0; i < HOSTSEG_MAX; i++) if (g_hostseg[i].busy && g_hostseg[i].frame + 8 < f) g_hostseg[i].busy = 0;
-    for (int i = 0; i < HOSTSEG_MAX && !m; i++) if (!g_hostseg[i].busy) {
-        if (!g_hostseg[i].mem) g_hostseg[i].mem = malloc(HOSTSEG_SZ);
-        g_hostseg[i].busy = 1; g_hostseg[i].frame = f; m = g_hostseg[i].mem; }
-    unsigned t = ++total;
+    int in_seg = 0;
+    for (size_t i = 0; i < g_nhostseg && cur; i++) if (cur >= (uintptr_t)g_hostseg[i].mem && o->end == g_hostseg[i].mem + g_hostseg[i].n) {
+        lo = g_hostseg[i].org_lo; hi = g_hostseg[i].org_hi; in_seg = 1; break;
+    }
+    if (!in_seg && o && o->recording && cur) {
+        uintptr_t own = cmd_own(o) && (uintptr_t)cmd_own(o) <= cur ? (uintptr_t)cmd_own(o) : cur < (uintptr_t)o->end ? cur : 0;
+        if (own) { lo = own; hi = cur > lo ? cur : lo + 1; }
+    }
+    for (size_t i = 0; i < g_nhostseg && !m; i++) if (!g_hostseg[i].busy && g_hostseg[i].n == n) {
+        g_hostseg[i] = (hostseg_t){g_hostseg[i].mem, n, 1, lo, hi, o ? o->rec_id : 0}; m = g_hostseg[i].mem;
+    }
+    if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
+        if (g_nhostseg == g_caphostseg) {
+            size_t cap = g_caphostseg ? g_caphostseg * 2 : 64;
+            hostseg_t *grown = realloc(g_hostseg, cap * sizeof *grown);
+            if (!grown) { free(m); m = NULL; }
+            else { g_hostseg = grown; g_caphostseg = cap; }
+        }
+        if (m) { g_hostseg[g_nhostseg++] = (hostseg_t){m, n, 1, lo, hi, o ? o->rec_id : 0}; g_hostseg_bytes += n; }
+    }
+    if (m && hi > lo) atomic_fetch_add_explicit(&g_hostseg_held, 1, memory_order_relaxed);
+    unsigned t = m ? ++total : total; size_t ns = g_nhostseg; uint64_t bytes = g_hostseg_bytes;
     pthread_mutex_unlock(&g_hostseg_mu);
-    if (!m) die("NVN 命令内存：游戏池已空，宿主补段 %d 段也用完（8 帧内）", HOSTSEG_MAX);
-    if (t == 1 || t % 256 == 0) LOG("[nvn] 游戏的命令内存池已空，宿主补段（累计 %u 次，帧 %llu）", t, (unsigned long long)f);
+    if (!m) die("NVN command memory: host-lent segments reached %u MB", HOSTSEG_CAP >> 20);
+    if (t == 1 || t % 1024 == 0) LOG("[nvn] command memory ran short; lent %zu KB (%u times, pool %zu segments / %llu KB)", n >> 10, t, ns, (unsigned long long)(bytes >> 10));
     return m;
 }
-NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
-    const pool_t *pl = (const pool_t *)p;
-    if (!pl || n < 64) {
-        if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); }
-        CB(c)->command_mem_size += HOSTSEG_SZ;
-        cmd_new_segment(CB(c), hostseg_take(), HOSTSEG_SZ); return;
+static void hostseg_written(const cmd_t *o, const uint8_t *p, uint64_t n) {
+    if (!n || !atomic_load_explicit(&g_hostseg_held, memory_order_relaxed)) return;
+    uintptr_t lo = (uintptr_t)p, hi = n > UINTPTR_MAX - lo ? UINTPTR_MAX : lo + (uintptr_t)n;
+    pthread_mutex_lock(&g_hostseg_mu);
+    for (size_t i = 0; i < g_nhostseg; i++) {
+        hostseg_t *s = &g_hostseg[i];
+        if (s->busy && s->org_hi > s->org_lo && s->rec_id != o->rec_id && s->org_hi > lo && s->org_lo < hi) {
+            s->busy = 0; atomic_fetch_sub_explicit(&g_hostseg_held, 1, memory_order_relaxed);
+        }
     }
-    if (!pl->mem) { LOG("【红】AddCommandMemory 池没有 CPU 存储"); return; }
+    pthread_mutex_unlock(&g_hostseg_mu);
+}
+
+static void ctl_set(cmd_t *o, uint8_t *m, size_t n) {
+    uint8_t *a = m ? align8(m) : NULL;
+    size_t pad = m ? (size_t)(a - m) : 0;
+    n = a && n > pad ? (n - pad) & ~(size_t)7 : 0;
+    if (n > 0xfffffff8u) n = 0xfffffff8u;
+    if (o->ctl_list && o->ctl_mem) {
+        if (n < 8) return;
+        uint64_t e = ctl_e(CTL_LINK, a, 0); memcpy(o->ctl_mem + o->ctl_used, &e, 8);
+    }
+    o->ctl_mem = a; o->ctl_size = (uint32_t)n; o->ctl_used = 0;
+}
+#define CTLSEG_SZ (64u << 10)
+static uint8_t *ctlseg_take(void) {
+    static uint64_t bytes; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu); uint64_t b = bytes += CTLSEG_SZ; pthread_mutex_unlock(&mu);
+    if (b > (256u << 20)) die("NVN control memory: host-lent control memory reached 256 MB");
+    uint8_t *m = malloc(CTLSEG_SZ); if (!m) die("NVN control memory: allocation failed");
+    return m;
+}
+static void ctl_put(cmd_t *o, uint64_t e) {
+    uint32_t need = e & CTL_LAST ? 8 : 16;
+    for (int tries = 0; !o->ctl_mem || o->ctl_size - o->ctl_used < need; tries++) {
+        if (!o->cb || !o->ctl_cb_enabled || tries == 2) { ctl_set(o, ctlseg_take(), CTLSEG_SZ); break; }
+        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, need, o->cb_data);
+    }
+    uint8_t *p = o->ctl_mem + o->ctl_used; memcpy(p, &e, 8); o->ctl_used += 8;
+    if (!o->ctl_list) o->ctl_list = p;
+}
+static void ctl_push(cmd_t *o, uint64_t e) {
+    if (o->ctl_q[1]) { ctl_put(o, o->ctl_q[0]); o->ctl_q[0] = o->ctl_q[1]; o->ctl_q[1] = 0; }
+    o->ctl_q[o->ctl_q[0] ? 1 : 0] = e;
+}
+static void ctl_flush(cmd_t *o) {
+    if (o->ctl_q[1]) { ctl_put(o, o->ctl_q[0]); o->ctl_q[0] = o->ctl_q[1]; o->ctl_q[1] = 0; }
+}
+static void ctl_chunk_close(cmd_t *o) {
+    if (o->chunk && o->cur > o->chunk) {
+        hostseg_written(o, o->chunk, (uint64_t)(o->cur - o->chunk));
+        ctl_push(o, ctl_e(CTL_CHUNK, o->chunk, (uint64_t)(o->cur - o->chunk)));
+    }
+    o->chunk = NULL;
+}
+NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { ctl_set(CB(c), m, n); }
+NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    cmd_t *o = CB(c); const pool_t *pl = (const pool_t *)p;
+    if (pl) { __atomic_store_n(&o->cmd_size, n, __ATOMIC_RELAXED); o->used = 0; }
+    if (!pl || n < sizeof(op_hdr)) {
+        if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); }
+        size_t sz = hostseg_size(o, !pl, n); cmd_new_segment(o, hostseg_take(o, sz), sz); return;
+    }
+    if (!pl->mem) { LOG("[RED] AddCommandMemory: pool has no CPU storage"); return; }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.grants++; g_cs.grant_bytes += n; if (!g_cs.grant_min || n < g_cs.grant_min) g_cs.grant_min = n; if (n > g_cs.grant_max) g_cs.grant_max = n; pthread_mutex_unlock(&g_cs_mu); }
-    CB(c)->command_mem_size += n;
-    cmd_new_segment(CB(c), pl->mem + off, n);
+    cmd_new_segment(o, pl->mem + off, n);
 }
-NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { (void)c; (void)m; (void)n; }
-static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload);
-#define REC(c, OP, T) ((T *)rec((c), (OP), sizeof(T)))
-NVN(nvnCommandBufferClearBuffer, void, NVNcommandBuffer *c, NVNbufferAddress dst, size_t n, uint32_t value) {
-    *REC(c, OP_CLEAR_BUFFER, p_clear_buffer) = (p_clear_buffer){dst, n, value};
+static __attribute__((noinline)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_t size) {
+    for (int tries = 0; !o->cur || o->cur > o->end || (size_t)(o->end - o->cur) < size; tries++) {
+        if (o->recording && o->cur && o->cur < o->end) { cmd_own_at(o, o->cur); hostseg_written(o, o->cur, 1); }
+        if (!o->cb || !o->cmd_cb_enabled || tries == 2) {
+            size_t sz = hostseg_size(o, 0, size); cmd_new_segment(o, hostseg_take(o, sz), sz); break;
+        }
+        if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
+        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
+    }
+    return o->cur;
 }
-NVN(nvnCommandBufferGetCommandMemorySize, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->command_mem_size; }
-// 取一条记录的空间；不够则按 NVN 约定回调游戏补命令内存
-// Get space for one record; if not enough, call back into the game per the NVN convention to add command memory
 static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     size = (size + 7) & ~7u;
-    for (int tries = 0; !o->cur || o->cur + size + OP_RESERVE > o->end; tries++) {
-        if (!o->cb || tries == 2) die("NVN 命令内存耗尽且无法补充（cb=%p）", (void *)o->cb);
-        if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
-        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size + OP_RESERVE, o->cb_data);
+    uint8_t *p = o->cur;
+    if (!p || p > o->end || (size_t)(o->end - p) < size) p = cmd_alloc_slow(o, size);
+    if (o->recording && o->chunk && (uint64_t)(p - o->chunk) + size > CTL_CHUNK_MAX) ctl_chunk_close(o);
+    o->cur = p + size; o->used += size;
+    if (o->recording == 2) { o->begin = p; o->recording = 1; }
+    if (o->recording) {
+        cmd_own_at(o, p);
+        if (size > CTL_CHUNK_MAX) { hostseg_written(o, p, size); ctl_push(o, ctl_e(CTL_CHUNK, p, CTL_ONE)); }
+        else if (!o->chunk) o->chunk = p;
+        ctl_flush(o);
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
-    uint8_t *p = o->cur; o->cur += size; put_hdr(p, 0, size); return p;
+    return p;
 }
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
-    if (o->recording) LOG("【红】BeginRecording 重入");
-    o->recording = 1;
-    uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->begin = p;
+    if (o->recording) LOG("[RED] BeginRecording re-entered");
+    o->recording = 2; o->begin = NULL;
+    o->rec_id = atomic_fetch_add_explicit(&g_rec_serial, 1, memory_order_relaxed) + 1;
+    o->chunk = NULL; o->ctl_list = NULL; o->ctl_q[0] = o->ctl_q[1] = 0; o->own_back = 0;
 }
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
-    uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8);
-    o->recording = 0;
-    return (NVNcommandHandle)o->begin;
-}
-NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition condition, int flags) {
-    p_fence_sync *r = REC(c, OP_FENCE_SYNC, p_fence_sync); *r = (p_fence_sync){s, condition, flags};
-    if (nvn_sync_trace_on()) atomic_fetch_add(&g_command_fence_records, 1);
-    sync_t *o = (sync_t *)s;
-    __atomic_store_n(&o->fence, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&o->fenced, 0, __ATOMIC_RELEASE);
+    ctl_chunk_close(o);
+    if (!o->ctl_q[0]) o->ctl_q[0] = ctl_e(CTL_CHUNK, NULL, 0);
+    ctl_flush(o); ctl_put(o, o->ctl_q[0] | CTL_LAST); o->ctl_q[0] = 0;
+    uint8_t *h = o->ctl_list; o->ctl_list = NULL; o->recording = 0;
+    return (NVNcommandHandle)(uintptr_t)h;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
-NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
-    for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
+static int command_handle_valid(NVNcommandHandle handle) {
+    nvn_cmd_cursor cursor = nvn_cmd_begin((const void *)(uintptr_t)handle); const uint8_t *record; op_hdr header; int next;
+    while ((next = nvn_cmd_next(&cursor, &record, &header)) > 0) {}
+    if (next < 0) LOG("[RED] NVN command list %#llx is malformed", (unsigned long long)handle);
+    return next == 0;
+}
+static void ctl_append_range(cmd_t *o, const uint8_t *p, size_t n) {
+    if (!n) return;
+    ctl_push(o, ctl_e(CTL_CHUNK, p, n > CTL_CHUNK_MAX ? CTL_ONE : n));
+}
+NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *handles) {
+    cmd_t *o = CB(c);
+    if (!o->recording || n < 0 || (n && !handles)) { LOG("[RED] CallCommands with invalid recording or handles"); return; }
+    for (int i = 0; i < n; i++) {
+        if (!command_handle_valid(handles[i])) continue;
+        ctl_chunk_close(o);
+        nvn_cmd_cursor cursor = nvn_cmd_begin((const void *)(uintptr_t)handles[i]); const uint8_t *record, *first = NULL, *end = NULL; op_hdr header;
+        while (nvn_cmd_next(&cursor, &record, &header) > 0) {
+            if (!first) { first = record; end = record + header.size; }
+            else if (record == end && (uint64_t)(end - first) + header.size <= CTL_CHUNK_MAX) end += header.size;
+            else { ctl_append_range(o, first, (size_t)(end - first)); first = record; end = record + header.size; }
+        }
+        if (first) ctl_append_range(o, first, (size_t)(end - first));
+        ctl_flush(o);
+    }
+}
+NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *handles) {
+    cmd_t *o = CB(c);
+    if (!o->recording || n < 0 || (n && !handles)) { LOG("[RED] CopyCommands with invalid recording or handles"); return; }
+    for (int i = 0; i < n; i++) {
+        if (!command_handle_valid(handles[i])) continue;
+        nvn_cmd_cursor cursor = nvn_cmd_begin((const void *)(uintptr_t)handles[i]); const uint8_t *record; op_hdr header;
+        while (nvn_cmd_next(&cursor, &record, &header) > 0) {
+            uint8_t *dst = cmd_alloc(o, header.size); memcpy(dst, record, header.size); cs_op(header.op, header.size);
+        }
+    }
+}
+NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition condition, int flags) {
+    p_fence_sync *r = (p_fence_sync *)(cmd_alloc(CB(c), (uint32_t)((sizeof(op_hdr) + sizeof *r + 7) & ~7u)) + sizeof(op_hdr));
+    uint8_t *p = (uint8_t *)r - sizeof(op_hdr); put_hdr(p, OP_FENCE_SYNC, (uint32_t)((sizeof(op_hdr) + sizeof *r + 7) & ~7u)); memset(r, 0, ((sizeof(op_hdr) + sizeof *r + 7) & ~7u) - sizeof(op_hdr)); *r = (p_fence_sync){s, condition, flags};
+    if (nvn_sync_trace_on()) atomic_fetch_add(&g_command_fence_records, 1);
+    sync_t *sync = (sync_t *)s; __atomic_store_n(&sync->fence, 0, __ATOMIC_RELAXED); __atomic_store_n(&sync->fenced, 0, __ATOMIC_RELEASE);
 }
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
-    (void)loc; (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
+    (void)loc; (void)flags; uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
     const ev_t *ev = (const ev_t *)e; volatile uint32_t *val = ev->val; uint32_t mm = m;
     memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
 }
@@ -1386,26 +1509,34 @@ NVN(nvnCommandBufferReportCounter, void, NVNcommandBuffer *c, NVNcounterType t, 
     uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_REPORT_COUNTER, 24); uint64_t tt = t; memcpy(p + 8, &tt, 8); memcpy(p + 16, &a, 8);
 }
 NVN(nvnCommandBufferCopyBufferToBuffer, void, NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddress dst, size_t n, int flags) {
-    (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), 32); put_hdr(p, OP_COPY_B2B, 32); uint64_t nn = n;
+    (void)flags; uint8_t *p = cmd_alloc(CB(c), 32); put_hdr(p, OP_COPY_B2B, 32); uint64_t nn = n;
     memcpy(p + 8, &src, 8); memcpy(p + 16, &dst, 8); memcpy(p + 24, &nn, 8);
 }
-// uniform 更新：数据在录制时拷进命令内存（NVN 语义：录制后调用方可改原数据），提交时写进缓冲
-// uniform update: the data is copied into command memory at record time (NVN semantics: the caller may modify the original data after recording) and written into the buffer at submit
 NVN(nvnCommandBufferUpdateUniformBuffer, void, NVNcommandBuffer *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data) {
-    (void)bufsz;
-    uint32_t sz = (uint32_t)(24 + n);
-    uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, OP_UPDATE_UB, (sz + 7) & ~7u);
-    uint64_t dst = buf + off, nn = n; memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8); memcpy(p + 24, data, n);
+    (void)bufsz; uint32_t sz = (uint32_t)(24 + n), aligned = (sz + 7) & ~7u; uint8_t *p = cmd_alloc(CB(c), aligned); put_hdr(p, OP_UPDATE_UB, aligned);
+    uint64_t dst = buf + off, nn = n; memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8); memcpy(p + 24, data, n); if (aligned > sz) memset(p + sz, 0, aligned - sz);
 }
+static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload);
+#define REC(c, OP, T) ((T *)rec((c), (OP), sizeof(T)))
+NVN(nvnCommandBufferClearBuffer, void, NVNcommandBuffer *c, NVNbufferAddress dst, size_t n, uint32_t value) {
+    *REC(c, OP_CLEAR_BUFFER, p_clear_buffer) = (p_clear_buffer){dst, n, value};
+}
+NVN(nvnCommandBufferGetCommandMemorySize, size_t, const NVNcommandBuffer *c) { return __atomic_load_n(&((const cmd_t *)c)->cmd_size, __ATOMIC_RELAXED); }
+NVN(nvnCommandBufferGetCommandMemoryUsed, size_t, const NVNcommandBuffer *c) { return (size_t)((const cmd_t *)c)->used; }
+NVN(nvnCommandBufferGetCommandMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *o = (const cmd_t *)c; return o->cur && o->end > o->cur ? (size_t)(o->end - o->cur) : 0; }
+static size_t ctl_used_now(const cmd_t *o) {
+    size_t used = o->ctl_used + 8u * (size_t)(!!o->ctl_q[0] + !!o->ctl_q[1]); return used < o->ctl_size ? used : o->ctl_size;
+}
+NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_size; }
+NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { return ctl_used_now((const cmd_t *)c); }
+NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *o = (const cmd_t *)c; return o->ctl_size - ctl_used_now(o); }
+NVN_NOPROTO(nvnCommandBufferSetCommandMemoryCallbackEnabled, void, NVNcommandBuffer *c, uint32_t on) { CB(c)->cmd_cb_enabled = B(on) != 0; }
+static void h_nvnCommandBufferSetControlMemoryCallbackEnabled(NVNcommandBuffer *c, uint32_t on) { CB(c)->ctl_cb_enabled = B(on) != 0; }
 
-// ---------- 渲染命令：参数按 nvn_obj.h 的载荷格式录进命令内存，回放见 nvn_mtl.m ----------
-// ---------- Render commands: parameters are recorded into command memory in the payload format of nvn_obj.h; for replay see nvn_mtl.m ----------
+// ---------- Render commands ----------
 static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
     uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
-    uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, op, sz);
-    memset(p + 8, 0, sz - 8);
-    return p + 8;
+    uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, op, sz); memset(p + 8, 0, sz - 8); return p + 8;
 }
 // 带数组的绑定记录按实际个数分配：前缀字段 + n 个元素（回放端只读前 n 个）。原先按最大个数定长记（绑顶点缓冲 272 字节、绑贴图 / 采样器 280 字节，
 // 实际常只有 1–2 个），空尾占每帧命令字节的四到五成；88 级法师的高级属性页每帧录 12.5 MB，把游戏自己的命令内存池（约每帧 105 段 × 128 KB）用空
@@ -1446,6 +1577,15 @@ NVN(nvnCommandBufferSetScissors, void, NVNcommandBuffer *c, int first, int n, co
 }
 NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
 NVN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t enable) { *REC(c, OP_DEPTH_CLAMP, uint32_t) = B(enable); }
+NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t enable) { *REC(c, OP_RAST_DISCARD, uint32_t) = B(enable) != 0; }
+NVN(nvnCommandBufferSetDepthBounds, void, NVNcommandBuffer *c, uint32_t enable, float lo, float hi) {
+    (void)c; (void)lo; (void)hi;
+    if (B(enable)) { static _Atomic int warned; if (!atomic_exchange(&warned, 1)) LOG("[RED] SetDepthBounds(true) is unsupported by the Classic Metal backend"); }
+}
+NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t enable) {
+    (void)c;
+    if (B(enable)) { static _Atomic int warned; if (!atomic_exchange(&warned, 1)) LOG("[RED] SetConservativeRasterEnable(true) is unsupported by the Classic Metal backend"); }
+}
 NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
     const prog_t *snapshot = snap_prog(p);
     if (g_bindtrace) {
@@ -1701,6 +1841,7 @@ typedef struct xowned {
     int n, async_safe;
     uint64_t *handles;
     uint8_t **blocks;
+    uint64_t **lists;
 } xowned;
 enum { XJ_SUBMIT, XJ_PRESENT, XJ_FRAME, XJ_WAIT };
 typedef struct {
@@ -1724,7 +1865,8 @@ typedef struct { uint8_t *p; size_t n, cap; uint64_t steps; int safe, copy; } xf
 static void x_owned_free(xowned *o) {
     if (!o) return;
     if (o->blocks) for (int i = 0; i < o->n; i++) free(o->blocks[i]);
-    free(o->blocks); free(o->handles); free(o);
+    if (o->lists) for (int i = 0; i < o->n; i++) free(o->lists[i]);
+    free(o->lists); free(o->blocks); free(o->handles); free(o);
 }
 static int x_flat_bytes(xflat *f, const void *p, size_t n) {
     if (!f->copy) return 1;
@@ -1756,49 +1898,52 @@ static int x_op_async_safe(uint32_t op) {
         case OP_BLEND_COLOR:
         case OP_COPY_IMAGE_STRIDE:
         case OP_DEPTH_CLAMP:
+        case OP_RAST_DISCARD:
             return 1;
         default:
             return 0;
     }
 }
-static int x_flat_walk(xflat *f, const uint8_t *p, unsigned depth) {
-    if (!p || depth >= 32) return 0;
-    for (;;) {
+static int x_flat_walk(xflat *f, const void *handle) {
+    nvn_cmd_cursor cursor = nvn_cmd_begin(handle); const uint8_t *record; op_hdr header; int next;
+    while ((next = nvn_cmd_next(&cursor, &record, &header)) > 0) {
         if (++f->steps > 4000000) return 0;
-        op_hdr h; memcpy(&h, p, sizeof h);
-        if (h.size < sizeof h || (h.size & 7)) return 0;
-        const uint8_t *a = p + sizeof h;
-        if (h.op == OP_END) return 1;
-        if (h.op == OP_BEGIN) { p += h.size; continue; }
-        if (h.op == OP_JUMP) {
-            if (h.size < 16) return 0;
-            memcpy(&p, a, sizeof p);
-            if (!p) return 0;
-            continue;
-        }
-        if (h.op == OP_CALL) {
-            if (h.size < 16) return 0;
-            const uint8_t *target; memcpy(&target, a, sizeof target);
-            if (!x_flat_walk(f, target, depth + 1)) return 0;
-            p += h.size;
-            continue;
-        }
-        if (!x_op_async_safe(h.op)) f->safe = 0;
-        if (!x_flat_bytes(f, p, h.size)) return 0;
-        p += h.size;
+        if (!x_op_async_safe(header.op)) f->safe = 0;
+        if (!x_flat_bytes(f, record, header.size)) return 0;
     }
+    return next == 0;
 }
-// Returns 1 for an owned-safe batch, 0 for a valid batch that needs the legacy
-// path, and -1 for malformed control flow. The scan allocates and copies nothing.
+// Returns 1 for an owned-safe batch, 0 for a valid batch that needs the
+// synchronous path, and -1 for malformed control or record bytes.
 static int x_owned_can_async(int n, const NVNcommandHandle *handles) {
     if (n < 0 || (n && !handles)) return -1;
     int safe = 1;
     for (int i = 0; i < n; i++) {
         xflat f = {.safe = 1};
-        if (!x_flat_walk(&f, (const uint8_t *)(uintptr_t)handles[i], 0)) return -1;
+        if (!x_flat_walk(&f, (const void *)(uintptr_t)handles[i])) return -1;
         safe &= f.safe;
     }
     return safe;
+}
+static uint64_t *x_owned_list(const uint8_t *records, size_t bytes, uint64_t count) {
+    size_t cap = count ? (size_t)count : 1;
+    if (cap > SIZE_MAX / sizeof(uint64_t)) return NULL;
+    uint64_t *list = calloc(cap, sizeof *list);
+    if (!list) return NULL;
+    if (!bytes) { list[0] = ctl_e(CTL_CHUNK, NULL, 0) | CTL_LAST; return list; }
+    const uint8_t *p = records, *first = records, *end = records + bytes; size_t n = 0, span = 0;
+    while (p < end) {
+        op_hdr header; memcpy(&header, p, sizeof header);
+        if (span && span + header.size > CTL_CHUNK_MAX) { list[n++] = ctl_e(CTL_CHUNK, first, span); first = p; span = 0; }
+        if (header.size > CTL_CHUNK_MAX) {
+            if (span) { list[n++] = ctl_e(CTL_CHUNK, first, span); span = 0; }
+            list[n++] = ctl_e(CTL_CHUNK, p, CTL_ONE); first = p + header.size;
+        } else span += header.size;
+        p += header.size;
+    }
+    if (span) list[n++] = ctl_e(CTL_CHUNK, first, span);
+    list[n - 1] |= CTL_LAST;
+    return list;
 }
 static xowned *x_owned_build(int n, const NVNcommandHandle *handles) {
     if (n < 0 || (n && !handles)) return NULL;
@@ -1808,16 +1953,18 @@ static xowned *x_owned_build(int n, const NVNcommandHandle *handles) {
     if (n) {
         o->handles = calloc((size_t)n, sizeof *o->handles);
         o->blocks = calloc((size_t)n, sizeof *o->blocks);
-        if (!o->handles || !o->blocks) { x_owned_free(o); return NULL; }
+        o->lists = calloc((size_t)n, sizeof *o->lists);
+        if (!o->handles || !o->blocks || !o->lists) { x_owned_free(o); return NULL; }
     }
     for (int i = 0; i < n; i++) {
         xflat f = {.safe = 1, .copy = 1};
-        op_hdr end = {OP_END, sizeof end};
-        if (!x_flat_walk(&f, (const uint8_t *)(uintptr_t)handles[i], 0) ||
-            !x_flat_bytes(&f, &end, sizeof end)) {
+        if (!x_flat_walk(&f, (const void *)(uintptr_t)handles[i])) {
             free(f.p); x_owned_free(o); return NULL;
         }
-        o->blocks[i] = f.p; o->handles[i] = (uintptr_t)f.p;
+        o->blocks[i] = f.p;
+        o->lists[i] = x_owned_list(f.p, f.n, f.steps);
+        if (!o->lists[i]) { x_owned_free(o); return NULL; }
+        o->handles[i] = (uintptr_t)o->lists[i];
         o->async_safe &= f.safe;
     }
     return o;
@@ -1826,7 +1973,6 @@ static xowned *x_owned_build(int n, const NVNcommandHandle *handles) {
 static void x_submit(const uint64_t *h, int n, uint64_t sub) {
     uint64_t t0 = now_ns(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), i0, y0, s0 = thr_sys_ns(); thr_counts(&i0, &y0);
     mtl_sub_begin();
-    mtl_sub_index(h, n);
     for (int i = 0; i < n; i++) { mtl_exec_rest(h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
     mtl_exec_rest(NULL, 0);
     uint64_t f = mtl_sub_commit();
@@ -1877,31 +2023,21 @@ static void x_start(void) {
     else LOG("[nvn] Translation thread started: submit and present jobs run in FIFO order (queue capacity %d, value-only async submit %s)", XQ, g_x_async ? "on" : "off");
     pthread_attr_destroy(&at);
 }
-static void bind_command_fences(const uint8_t *p, uint64_t submit, unsigned depth) {
-    if (!p || depth >= 16) return;
-    for (unsigned steps = 0; steps < 1000000; steps++) {
-        op_hdr h; memcpy(&h, p, sizeof h);
-        if (h.size < sizeof h || (h.size & 7)) { LOG("【红】FenceSync 扫描遇到非法命令记录 size=%u", h.size); return; }
-        const uint8_t *a = p + sizeof h;
-        if (h.op == OP_END) return;
-        if (h.op == OP_JUMP) { memcpy(&p, a, sizeof p); continue; }
-        if (h.op == OP_CALL) {
-            uint64_t target; memcpy(&target, a, sizeof target);
-            bind_command_fences((const uint8_t *)(uintptr_t)target, submit, depth + 1);
-        } else if (h.op == OP_FENCE_SYNC) {
-            p_fence_sync f; memcpy(&f, a, sizeof f);
-            sync_t *s = (sync_t *)f.sync;
-            int accepted = s && s->magic == MAGIC('S', 'Y', 'N', 'C');
-            command_fence_observe(s, accepted);
-            if (accepted) {
-                sync_set(s, submit);
-                nvn_sync_trace_mark("nvnCommandBufferFenceSync", "bound-to-submit", submit, (uintptr_t)s);
-            }
-            else LOG("【红】FenceSync 命令引用未初始化的 sync");
-        }
-        p += h.size;
+static void bind_command_fences(const void *handle, uint64_t submit) {
+    nvn_cmd_cursor cursor = nvn_cmd_begin(handle); const uint8_t *record; op_hdr header; int next;
+    while ((next = nvn_cmd_next(&cursor, &record, &header)) > 0) {
+        if (header.op != OP_FENCE_SYNC) continue;
+        if (header.size < sizeof(op_hdr) + sizeof(p_fence_sync)) { next = -1; break; }
+        p_fence_sync fence; memcpy(&fence, record + sizeof(op_hdr), sizeof fence);
+        sync_t *sync = (sync_t *)fence.sync;
+        int accepted = sync && sync->magic == MAGIC('S', 'Y', 'N', 'C');
+        command_fence_observe(sync, accepted);
+        if (accepted) {
+            sync_set(sync, submit);
+            nvn_sync_trace_mark("nvnCommandBufferFenceSync", "bound-to-submit", submit, (uintptr_t)sync);
+        } else LOG("[RED] FenceSync record references an uninitialized sync");
     }
-    LOG("【红】FenceSync 命令扫描超过 1000000 条记录");
+    if (next < 0) LOG("[RED] FenceSync scan rejected a malformed command list");
 }
 static uint64_t x_push(xjob *j) {   // 返回任务号 | Returns the job number
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, x_start);
@@ -1910,7 +2046,7 @@ static uint64_t x_push(xjob *j) {   // 返回任务号 | Returns the job number
     uint64_t job = ++g_xq_in;
     if (j->kind == XJ_SUBMIT) {
         j->sub = atomic_fetch_add(&g_x_subs, 1) + 1;
-        for (int i = 0; i < j->n; i++) bind_command_fences((const uint8_t *)(uintptr_t)j->h[i], j->sub, 0);
+        for (int i = 0; i < j->n; i++) bind_command_fences((const void *)(uintptr_t)j->h[i], j->sub);
     }
     if (g_x_sync) {   // 当场执行：单线程提交时与旧路径同序 | Run in place: with single-thread submission the order is the same as the old path
         pthread_mutex_unlock(&g_xmu); x_run(j, job); pthread_mutex_lock(&g_xmu);
@@ -2009,7 +2145,6 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
 static void nvn_nop(void) {}
 static const char *const g_nops[] = {
     "nvnCommandBufferDispatchComputeIndirect",
-    "nvnCommandBufferSetDepthBounds",
     "nvnCommandBufferWaitSync",    // 每帧 1 次。GPU 侧等一个同步对象，不是 CPU 读回（CPU 等 GPU 走 nvnSyncWait，已按栅栏真等）。同步对象只有两种来源： | 1 time per frame. A GPU-side wait on a sync object, not a CPU readback (CPU waits on the GPU via nvnSyncWait, which already truly waits on the fence). Sync objects have only two sources:
                                    // QueueFenceSync 与 WindowAcquireTexture，栅栏值都取「记录时已提交的最大值」，含 WaitSync 的命令缓冲必在其后提交到同一条队列。
                                    // 翻译层只有一条 Metal 队列（游戏各帧与出图都提交到它）：Metal 4 每个编码器开头都设「等队列上此前全部阶段」的屏障，
@@ -2077,7 +2212,6 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval;
     memcpy(o->tex, s->tex, sizeof o->tex);
-    for (int i = 0; i < o->ntex; i++) if (o->tex[i]) mtl_xv_window_tex(CTX(o->tex[i])->serial);
     LOG("[nvn] WindowInitialize 交换链 %d 张 间隔 %d 首张 %dx%d 格式 %#x", o->ntex, o->interval,
         o->ntex ? (int)CTX(o->tex[0])->d.width : 0, o->ntex ? (int)CTX(o->tex[0])->d.height : 0, o->ntex ? CTX(o->tex[0])->d.format : 0);
     return 1;
@@ -2459,10 +2593,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
         }
         trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
-        static uint64_t pl, pst, pf, pudc; uint64_t l, st, fu; mtl_bw(&l, &st, &fu);
+        static uint64_t pl, pst, pf; uint64_t l, st, fu; mtl_bw(&l, &st, &fu);
         trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
-        uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
-        pl = l; pst = st; pf = fu; pudc = udc;
+        pl = l; pst = st; pf = fu;
         static uint64_t pae, par; uint64_t ae_, ar_; mtl_args_stats(&ae_, &ar_);
         trow(f, "@args_enc", (double)(ae_ - pae)); trow(f, "@args_reuse", (double)(ar_ - par)); pae = ae_; par = ar_;
         static uint64_t puc, pus; uint64_t uc_, us_; mtl_use_stats(&uc_, &us_);
