@@ -1,5 +1,7 @@
 # Octopath Traveler II macOS trial
 
+> Historical bring-up record, not the current installation procedure. The Classic Metal backend is now vendored in this fork. Use the [project README](../README.md) for current build instructions and tested compatibility; the observations below retain their original trial context.
+
 ## Scope
 
 This trial combines nxnative's host, UE tooling, offline shader pipeline and profile flow with the classic-Metal (`DM_NVN_M3`) NVN backend derived from d2r-mobile/route-a. It targets macOS 15 and does not change the default backend. The trial is enabled only when `M3_GFX_DIR` is supplied at build time and `OT2_NVN_HLE=1` is supplied at run time.

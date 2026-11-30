@@ -139,6 +139,8 @@ The generated project's CPU target and the iPhone SDK compile check default to `
 
 ## Simulator smoke testing (classic NVN)
 
+See the [Hades II user guide](hades-ii.md) for version-specific installation, Personal Team provisioning, the measured simulator settings and the separate physical-device acceptance criteria.
+
 On an Apple silicon Mac, a prepared offline NVN game whose shaders fit Tier 1 argument buffers can also be built for the ARM64 iOS Simulator. The simulator's Metal device is not the GPU in the selected iPad model. It can report no unified memory even when shared no-copy buffers work; the host still checks the actual pool buffer address. Automatic file backing remains a physical-device policy, but `DM_GUEST_FILE=1` can test it explicitly in the simulator.
 
 For Hades II, prepare the project as above, optionally with `DM_ENTITLEMENTS=` and `DM_IOS_CPU=apple-a12`, then build Release for a simulator destination without signing:
@@ -335,7 +337,7 @@ The game's own work and its frame rate stay as they are; the host avoids work of
 - **Packing:** for a Vulkan game the NSP script runs `vk_shaders.py` (Mac and iOS libraries in `<id>_build/shader/vk` and `shader/ios/vk`) in place of the NVN shader split and chain build.
 
 **Hades II (`0100A00019DE0000`)**
-- **Engine:** Supergiant Games' engine, SDK 19.3.9, base game v0 (the NACP's display version is 0.0.126424). Unlike Hades it renders with **NVN**, and its ExeFS holds only main and sdk. The NSP script's provisional profile booted it on the Mac with no host change: title, a new save, the opening and Erebus at 60 fps. It plays on an iPhone.
+- **Engine:** Supergiant Games' engine, SDK 19.3.9, base game v0 (the NACP's display version is 0.0.126424). Unlike Hades it renders with **NVN**, and its ExeFS holds only main and sdk. The upstream NSP script's provisional profile booted it on the Mac with no host change: title, a new save, the opening and Erebus at 60 fps; upstream also reports iPhone gameplay. The local Classic Metal measurements in this fork are on update `v589824`, including a 32-minute simulator soak and an unsigned A12 device build, not verified A12X device gameplay. See the [Hades II guide](hades-ii.md).
 - **Shaders:** 88 BNSH files in `Shaders/NVN/bin` (`.vert` / `.frag`; the `.shader` files list each program's pair). They bind textures at fixed, sparse slots: 0, 1, 3, 6, 8, 11, 15, 21, 25, 26, 30, 31 and 34. Slot 34 (`SceneFade.frag`, c2 0x130) lies past the driver's 32 combined slots, inside the image table at 0x120; the game has no image bindings, and a bound texture there wins over an unbound image (`nvn_mtl.m`).
 - **Online:** its `EOS_*` imports (Epic Online Services, `nro/EOSSDK-Switch-Shipping.nro`) stay offline, as in Hades: `ro::RegisterModuleInfo` fails (red line), so the game never loads the NRO. SDK 19's `nn::ro::LoadModule` takes one more bool (`…mib`); the host hooks that form and `ro::Finalize` too, so neither reaches the SDK's `ldr:ro` client.
 - **Memory:** no system resource; the game asks for a 3.10 GB heap, which the 4 GB layout's heap region holds. main has an 82 MB bss, so the profile's `mem_used` is 108 MB. Resident memory levels off at about 3.4 GB in Erebus on the Mac.
