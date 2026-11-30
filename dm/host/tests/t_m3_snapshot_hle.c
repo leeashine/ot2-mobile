@@ -28,6 +28,30 @@ void test_buffer_abi(void) {
 // Deterministic regression for the DM_NVN_ASYNC_SUBMIT ownership seam.
 // The parent Objective-C test calls this public helper.
 void test_owned_submission(void) {
+    static const uint8_t expected_async_safe[OP_COUNT_] = {
+        [OP_VIEWPORTS] = 1,
+        [OP_SCISSOR] = 1,
+        [OP_DEPTH_RANGE] = 1,
+        [OP_BIND_STATE] = 1,
+        [OP_BIND_VATTR] = 1,
+        [OP_BIND_VSTREAM] = 1,
+        [OP_STENCIL] = 1,
+        [OP_POLY_OFFSET] = 1,
+        [OP_COPY_STRIDE] = 1,
+        [OP_BLEND_COLOR] = 1,
+        [OP_COPY_IMAGE_STRIDE] = 1,
+        [OP_DEPTH_CLAMP] = 1,
+    };
+    for (uint32_t op = 0; op < OP_COUNT_; op++)
+        assert(x_op_async_safe(op) == expected_async_safe[op]);
+    assert(!x_op_async_safe(OP_COUNT_) && !x_op_async_safe(UINT32_MAX));
+    assert(!x_op_async_safe(OP_BIND_PROGRAM));
+    assert(!x_op_async_safe(OP_SET_RT));
+    assert(!x_op_async_safe(OP_COPY_T2T));
+    assert(!x_op_async_safe(OP_FENCE_SYNC));
+    assert(!x_op_async_safe(OP_CLEAR_COLOR));
+    assert(!x_op_async_safe(OP_CLEAR_DS));
+    assert(!x_op_async_safe(OP_CLEAR_TEX));
     uint8_t called[48] = {0}, jumped[40] = {0}, root[40] = {0};
     put_hdr(called, OP_BEGIN, 8);
     put_hdr(called + 8, OP_UPDATE_UB, 32);
@@ -80,29 +104,52 @@ void test_owned_submission(void) {
     assert(h.op == OP_END && h.size == 8);
     x_owned_free(owned);
 
-    uint8_t safe[48] = {0};
-    put_hdr(safe, OP_BEGIN, 8);
-    put_hdr(safe + 8, OP_CLEAR_COLOR, 32);
-    memcpy(safe + 16, &clear, sizeof clear);
-    put_hdr(safe + 40, OP_END, 8);
-    handle = (NVNcommandHandle)safe;
+    uint8_t clear_only[48] = {0};
+    put_hdr(clear_only, OP_BEGIN, 8);
+    put_hdr(clear_only + 8, OP_CLEAR_COLOR, 32);
+    memcpy(clear_only + 16, &clear, sizeof clear);
+    put_hdr(clear_only + 40, OP_END, 8);
+    handle = (NVNcommandHandle)clear_only;
+    assert(x_owned_can_async(1, &handle) == 0);
+    owned = x_owned_build(1, &handle);
+    assert(owned && !owned->async_safe);
+    x_owned_free(owned);
+
+    uint8_t pure[72] = {0};
+    p_scissor scissor = {1, 2, 640, 360};
+    p_depth_range depth_range = {0.125f, 0.875f};
+    uint32_t depth_clamp = 1;
+    put_hdr(pure, OP_BEGIN, 8);
+    put_hdr(pure + 8, OP_SCISSOR, 24);
+    memcpy(pure + 16, &scissor, sizeof scissor);
+    put_hdr(pure + 32, OP_DEPTH_RANGE, 16);
+    memcpy(pure + 40, &depth_range, sizeof depth_range);
+    put_hdr(pure + 48, OP_DEPTH_CLAMP, 16);
+    memcpy(pure + 56, &depth_clamp, sizeof depth_clamp);
+    put_hdr(pure + 64, OP_END, 8);
+    handle = (NVNcommandHandle)pure;
     assert(x_owned_can_async(1, &handle) == 1);
     owned = x_owned_build(1, &handle);
     assert(owned && owned->async_safe);
-    memset(safe, 0xa5, sizeof safe);
+    memset(pure, 0xa5, sizeof pure);
     p = owned->blocks[0];
     memcpy(&h, p, sizeof h);
-    assert(h.op == OP_CLEAR_COLOR && h.size == 32);
-    memcpy(&got_clear, p + 8, sizeof got_clear);
-    assert(!memcmp(&got_clear, &clear, sizeof clear));
+    assert(h.op == OP_SCISSOR && h.size == 24);
+    p_scissor got_scissor;
+    memcpy(&got_scissor, p + 8, sizeof got_scissor);
+    assert(!memcmp(&got_scissor, &scissor, sizeof scissor));
     x_owned_free(owned);
 
-    uint8_t unsafe[48] = {0};
-    put_hdr(unsafe, OP_BEGIN, 8);
-    put_hdr(unsafe + 8, OP_COPY_B2B, 32);
-    put_hdr(unsafe + 40, OP_END, 8);
-    handle = (NVNcommandHandle)unsafe;
-    assert(x_owned_can_async(1, &handle) == 0);
+    // Simulate mutation between the allocation-free scan and the owned flatten.
+    // The second classification must prevent this copy from being enqueued.
+    memset(pure, 0, sizeof pure);
+    put_hdr(pure, OP_BEGIN, 8);
+    put_hdr(pure + 8, OP_SCISSOR, 24);
+    memcpy(pure + 16, &scissor, sizeof scissor);
+    put_hdr(pure + 32, OP_END, 8);
+    handle = (NVNcommandHandle)pure;
+    assert(x_owned_can_async(1, &handle) == 1);
+    put_hdr(pure + 8, OP_BIND_PROGRAM, 24);
     owned = x_owned_build(1, &handle);
     assert(owned && !owned->async_safe);
     x_owned_free(owned);

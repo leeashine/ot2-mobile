@@ -24,7 +24,7 @@
 #define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
 static uint8_t *g_as;              // ASLR region base = the whole block
 static uint8_t *g_heap; static size_t g_heap_cur, g_heap_cap;
-static _Atomic size_t g_heap_file_peak;
+static _Atomic size_t g_heap_file_peak;   // greatest host-page extent ever exposed
 static _Atomic int g_heap_file;
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
 int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
@@ -84,8 +84,12 @@ static int heap_file_protection_ok(int fd, char *why, size_t nwhy) {
 #endif
 
 static void heap_files_restore_anonymous(int made) {
-    for (int i = 0; i < made; i++) if (g_heap_files[i] >= 0) close(g_heap_files[i]);
-    g_heap_file_n = 0; g_heap_file = 0;
+    for (int i = 0; i < made; i++) {
+        if (g_heap_files[i] >= 0) close(g_heap_files[i]);
+        g_heap_files[i] = -1;
+    }
+    g_heap_file_n = 0; g_heap_file_chunk = 0; g_heap_file_min_free = 0;
+    atomic_store(&g_heap_file, 0); atomic_store(&g_heap_file_peak, 0);
     atomic_store(&g_heap_file_allocated, 0); atomic_store(&g_heap_file_dirty, 0);
     atomic_store(&g_heap_file_free, 0); atomic_store(&g_heap_file_read, 0);
     atomic_store(&g_heap_file_written, 0); atomic_store(&g_heap_file_pageins, 0);
@@ -94,8 +98,7 @@ static void heap_files_restore_anonymous(int made) {
         die("cannot restore anonymous guest heap after file-backing failure (errno %d)", errno);
 }
 
-static uint64_t heap_file_dirty_bytes(unsigned char *vec, size_t page) {
-    size_t peak = atomic_load(&g_heap_file_peak);
+static uint64_t heap_file_dirty_bytes(unsigned char *vec, size_t page, size_t peak) {
     if (!peak) return 0;
     size_t span = (peak + page - 1) & ~(page - 1);
     if (mincore(g_heap, span, (char *)vec)) return UINT64_MAX;
@@ -104,36 +107,94 @@ static uint64_t heap_file_dirty_bytes(unsigned char *vec, size_t page) {
     return pages * page;
 }
 
+enum heap_file_guard_action {
+    HEAP_FILE_GUARD_CONTINUE,
+    HEAP_FILE_GUARD_REFRESH_DIRTY,
+    HEAP_FILE_GUARD_STOP_LOW_SPACE,
+    HEAP_FILE_GUARD_STOP_ERROR,
+};
+
+// A stale dirty count is safe only while even the whole exposed file range fits
+// above the margin. A fresh count also covers bytes exposed during its mincore
+// pass conservatively, because those bytes may already have been written.
+static enum heap_file_guard_action heap_file_guard_decide(
+        uint64_t free_bytes, uint64_t dirty, size_t sampled_peak, size_t exposed_peak,
+        uint64_t margin, int dirty_fresh, int failed) {
+    if (failed) return HEAP_FILE_GUARD_STOP_ERROR;
+    if (!margin) return HEAP_FILE_GUARD_CONTINUE;
+    if (free_bytes < margin) return HEAP_FILE_GUARD_STOP_LOW_SPACE;
+    uint64_t possible_dirty = dirty;
+    if (!dirty_fresh) {
+        possible_dirty = exposed_peak;
+    } else if (exposed_peak > sampled_peak) {
+        uint64_t growth = exposed_peak - sampled_peak;
+        possible_dirty = dirty > UINT64_MAX - growth ? UINT64_MAX : dirty + growth;
+    }
+    if (possible_dirty <= free_bytes - margin) return HEAP_FILE_GUARD_CONTINUE;
+    return dirty_fresh ? HEAP_FILE_GUARD_STOP_LOW_SPACE : HEAP_FILE_GUARD_REFRESH_DIRTY;
+}
+
+static void heap_file_stop(const char *why) {
+    dm_host_shutdown(why);
+    pthread_exit(NULL);  // Another thread may already be shutting the host down.
+}
+
 static void *heap_file_watch(void *unused) {
     (void)unused;
     const double G = 1073741824.0; const size_t page = (size_t)getpagesize();
     unsigned char *vec = malloc((g_heap_cap + page - 1) / page);
     if (!vec && g_heap_file_min_free) {
         LOG("[RED] [mem] guest heap file: cannot allocate the disk-margin page map; stopping safely");
-        _exit(87);
+        heap_file_stop("guest heap disk guard failure");
     }
-    uint64_t dirty = 0;
+    uint64_t dirty = 0; size_t sampled_peak = 0;
     for (unsigned sec = 1;; sec++) {
         sleep(1);
-        if (sec == 1 || sec % 10 == 1) {
-            dirty = vec ? heap_file_dirty_bytes(vec, page) : 0;
-            if (dirty == UINT64_MAX) {
+        struct statfs fs; memset(&fs, 0, sizeof fs);
+        int fs_error = fstatfs(g_heap_files[0], &fs), saved_errno = errno;
+        uint64_t free_bytes = !fs_error && fs.f_bavail > 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
+        atomic_store(&g_heap_file_free, free_bytes);
+        size_t exposed_peak = atomic_load(&g_heap_file_peak);
+        int sample_due = sec == 1 || sec % 10 == 1;
+        enum heap_file_guard_action guard = heap_file_guard_decide(
+            free_bytes, dirty, sampled_peak, exposed_peak, g_heap_file_min_free, 0, fs_error);
+        if (guard == HEAP_FILE_GUARD_STOP_ERROR) {
+            LOG("[RED] [mem] guest heap file: cannot read free disk space (errno %d); stopping safely", saved_errno);
+            heap_file_stop("guest heap disk guard failure");
+        }
+        if (guard != HEAP_FILE_GUARD_STOP_LOW_SPACE &&
+            (sample_due || guard == HEAP_FILE_GUARD_REFRESH_DIRTY)) {
+            if (!vec) {
+                LOG("[RED] [mem] guest heap file: cannot refresh dirty pages near the disk margin; stopping safely");
+                heap_file_stop("guest heap disk guard failure");
+            }
+            sampled_peak = exposed_peak;
+            dirty = heap_file_dirty_bytes(vec, page, sampled_peak);
+            guard = heap_file_guard_decide(
+                free_bytes, dirty, sampled_peak, exposed_peak, g_heap_file_min_free, 1, dirty == UINT64_MAX);
+            if (guard == HEAP_FILE_GUARD_STOP_ERROR) {
                 LOG("[RED] [mem] guest heap file: cannot count dirty pages (errno %d); stopping safely", errno);
-                _exit(87);
+                heap_file_stop("guest heap disk guard failure");
             }
             atomic_store(&g_heap_file_dirty, dirty);
+            exposed_peak = atomic_load(&g_heap_file_peak);
+            guard = heap_file_guard_decide(
+                free_bytes, dirty, sampled_peak, exposed_peak, g_heap_file_min_free, 1, 0);
         }
-        struct statfs fs;
-        if (fstatfs(g_heap_files[0], &fs)) {
-            LOG("[RED] [mem] guest heap file: cannot read free disk space (errno %d); stopping safely", errno);
-            _exit(87);
-        }
-        uint64_t free_bytes = fs.f_bavail > 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
-        atomic_store(&g_heap_file_free, free_bytes);
-        if (g_heap_file_min_free && (free_bytes < dirty || free_bytes - dirty < g_heap_file_min_free)) {
-            LOG("[RED] [mem] guest heap file: %.2f GiB free, with %.2f GiB still dirty, leaves less than the %.2f GiB safety margin; stopping",
-                free_bytes / G, dirty / G, g_heap_file_min_free / G);
-            _exit(87);
+        if (guard == HEAP_FILE_GUARD_STOP_LOW_SPACE) {
+            if (free_bytes < g_heap_file_min_free) {
+                LOG("[RED] [mem] guest heap file: %.2f GiB free is below the %.2f GiB safety margin; stopping safely",
+                    free_bytes / G, g_heap_file_min_free / G);
+            } else {
+                uint64_t guarded_dirty = dirty;
+                if (exposed_peak > sampled_peak) {
+                    uint64_t growth = exposed_peak - sampled_peak;
+                    guarded_dirty = dirty > UINT64_MAX - growth ? UINT64_MAX : dirty + growth;
+                }
+                LOG("[RED] [mem] guest heap file: %.2f GiB free, with up to %.2f GiB dirty or newly exposed, leaves less than the %.2f GiB safety margin; stopping safely",
+                    free_bytes / G, guarded_dirty / G, g_heap_file_min_free / G);
+            }
+            heap_file_stop("guest heap disk safety margin");
         }
         if (sec % 10) continue;
         uint64_t allocated = 0;
@@ -141,7 +202,7 @@ static void *heap_file_watch(void *unused) {
             struct stat st;
             if (fstat(g_heap_files[i], &st)) {
                 LOG("[RED] [mem] guest heap file: cannot read file %d allocation (errno %d); stopping safely", i, errno);
-                _exit(87);
+                heap_file_stop("guest heap disk guard failure");
             }
             allocated += (uint64_t)st.st_blocks * 512;
         }
@@ -163,17 +224,17 @@ static void *heap_file_watch(void *unused) {
     return NULL;
 }
 
-int svc_guest_file_stats(uint64_t *allocated, uint64_t *dirty, uint64_t *free_bytes,
-                         uint64_t *read_bytes, uint64_t *written_bytes, uint64_t *pageins,
-                         uint64_t *external) {
-    if (allocated) *allocated = atomic_load(&g_heap_file_allocated);
-    if (dirty) *dirty = atomic_load(&g_heap_file_dirty);
-    if (free_bytes) *free_bytes = atomic_load(&g_heap_file_free);
-    if (read_bytes) *read_bytes = atomic_load(&g_heap_file_read);
-    if (written_bytes) *written_bytes = atomic_load(&g_heap_file_written);
-    if (pageins) *pageins = atomic_load(&g_heap_file_pageins);
-    if (external) *external = atomic_load(&g_heap_file_external);
-    return g_heap_file;
+int svc_guest_file_stats(dm_guest_file_stats *stats) {
+    if (stats) {
+        stats->allocated = atomic_load(&g_heap_file_allocated);
+        stats->dirty = atomic_load(&g_heap_file_dirty);
+        stats->free_bytes = atomic_load(&g_heap_file_free);
+        stats->read_bytes = atomic_load(&g_heap_file_read);
+        stats->written_bytes = atomic_load(&g_heap_file_written);
+        stats->pageins = atomic_load(&g_heap_file_pageins);
+        stats->external = atomic_load(&g_heap_file_external);
+    }
+    return atomic_load(&g_heap_file);
 }
 
 static void map_guest_heap_file(void) {
@@ -390,7 +451,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             size_t peak = atomic_load(&g_heap_file_peak);
             size_t old_end = size < peak ? size : peak;
             if (old_end > g_heap_cur) memset(g_heap + g_heap_cur, 0, old_end - g_heap_cur);
-            if (size > peak) atomic_store(&g_heap_file_peak, size);
+            size_t page = (size_t)getpagesize(), exposed = (size + page - 1) & ~(page - 1);
+            if (exposed > peak) atomic_store(&g_heap_file_peak, exposed);
         }
         if (!g_flag.svc && size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         g_heap_cur = size;

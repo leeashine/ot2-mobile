@@ -23,7 +23,7 @@
 // sync object = submit fence value, and waits are released only after the GPU completes.
 // Every implementation gets a compile-time signature check against the prototypes in nvn_protos.h (NVNboolean parameters are received as uint32_t, only the low 8 bits are looked at).
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
-// DM_NVN_ASYNC_SUBMIT=1 asynchronously replays only copied, self-contained submissions; DM_NVN_SYNC=1 forces synchronous comparison; DM_FPS_TARGET=30 enables 30-FPS guest acquire pacing (an explicit DM_PRESENT_HZ wins).
+// DM_NVN_ASYNC_SUBMIT=1 asynchronously replays only copied value-only state submissions; DM_NVN_SYNC=1 forces synchronous comparison; DM_FPS_TARGET=30 enables 30-FPS guest acquire pacing (an explicit DM_PRESENT_HZ wins).
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
@@ -1694,9 +1694,9 @@ static void set_time_constraint(rt_decl *d, uint64_t period_ns);
 static void rt_comp_tick(rt_decl *d, uint64_t period_ns);
 // Replay, present and frame-number changes run in FIFO order on one translation thread.
 // By default SubmitCommands retains the legacy raw-pointer path and waits until replay has
-// consumed caller command memory. DM_NVN_ASYNC_SUBMIT=1 copies only self-contained batches
-// into canonical owned streams; a record that still depends on mutable descriptors or CPU
-// storage stays on the legacy synchronous path. DM_NVN_SYNC=1 remains the comparison mode.
+// consumed caller command memory. DM_NVN_ASYNC_SUBMIT=1 copies only value-only state batches
+// with no resource references or GPU work into canonical owned streams; every other record
+// stays on the legacy synchronous path. DM_NVN_SYNC=1 remains the comparison mode.
 typedef struct xowned {
     int n, async_safe;
     uint64_t *handles;
@@ -1741,16 +1741,24 @@ static int x_flat_bytes(xflat *f, const void *p, size_t n) {
     memcpy(f->p + f->n, p, n); f->n = need; return 1;
 }
 static int x_op_async_safe(uint32_t op) {
+    // Only copied scalar/value state is eligible. Resource references, GPU work,
+    // clears, barriers, synchronization, and unknown operations stay synchronous.
     switch (op) {
-        case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_COPY_B2B: case OP_UPDATE_UB:
-        case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO:
-        case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
-        case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH:
-        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL:
-        case OP_COPY_B2T: case OP_COPY_T2B: case OP_CLEAR_BUFFER:
-            return 0;
+        case OP_VIEWPORTS:
+        case OP_SCISSOR:
+        case OP_DEPTH_RANGE:
+        case OP_BIND_STATE:
+        case OP_BIND_VATTR:
+        case OP_BIND_VSTREAM:
+        case OP_STENCIL:
+        case OP_POLY_OFFSET:
+        case OP_COPY_STRIDE:
+        case OP_BLEND_COLOR:
+        case OP_COPY_IMAGE_STRIDE:
+        case OP_DEPTH_CLAMP:
+            return 1;
         default:
-            return op < OP_COUNT_;
+            return 0;
     }
 }
 static int x_flat_walk(xflat *f, const uint8_t *p, unsigned depth) {
@@ -1866,7 +1874,7 @@ static void x_start(void) {
     if (g_x_sync) { LOG("[nvn] DM_NVN_SYNC=1：翻译在提交线程上同步做（对照档）"); return; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0); pthread_attr_setstacksize(&at, 8 << 20);
     if (pthread_create(&g_x_thr, &at, x_thread, NULL)) { LOG("【红】翻译线程起不来，改为同步翻译"); g_x_sync = 1; }
-    else LOG("[nvn] 翻译线程已起：提交 / 出图在翻译线程上按序执行（队列 %d 项，owned submit %s）", XQ, g_x_async ? "on" : "off");
+    else LOG("[nvn] Translation thread started: submit and present jobs run in FIFO order (queue capacity %d, value-only async submit %s)", XQ, g_x_async ? "on" : "off");
     pthread_attr_destroy(&at);
 }
 static void bind_command_fences(const uint8_t *p, uint64_t submit, unsigned depth) {
@@ -1970,12 +1978,17 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     uint64_t t = nvn_sync_trace_begin("nvnQueueSubmitCommands", q, 0, n > 0 ? (uint64_t)n : 0);
     int async = x_async_submit_on(), can_async = async ? x_owned_can_async(n, h) : 0;
     xowned *owned = can_async > 0 ? x_owned_build(n, h) : NULL;
+    // Recheck the classification produced while flattening the owned copy: the
+    // caller's stream may have changed after the allocation-free eligibility scan.
+    if (owned && !owned->async_safe) {
+        x_owned_free(owned); owned = NULL; can_async = 0;
+    }
     if (async && can_async == 0) {
         static _Atomic int said;
-        if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_NVN_ASYNC_SUBMIT：含可变描述符或 CPU 存储引用的提交保留同步原始命令路径");
+        if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_NVN_ASYNC_SUBMIT: a submission contains resource references, GPU work, or non-value state; replaying it synchronously");
     } else if (async && (can_async < 0 || !owned)) {
         static _Atomic int said;
-        if (!atomic_exchange(&said, 1)) LOG("【红】DM_NVN_ASYNC_SUBMIT：命令扫描或复制失败，本次保留同步原始命令路径");
+        if (!atomic_exchange(&said, 1)) LOG("[RED] DM_NVN_ASYNC_SUBMIT: command scan or copy failed; replaying this submission synchronously");
     }
     gfx_enter();
     ((queue_t *)q)->submits++;
@@ -2374,16 +2387,16 @@ static void present_cfg(const win_t *o) {
     g_hz = e ? atoi(e) : g_fps_target;
     g_hz_auto = !e && scr > 0;
     if (target && !e && !g_fps_target_opt)
-        LOG("[nvn] 【警告】DM_FPS_TARGET=%s 不支持；仅 30 为优化档，保留 60 Hz", target);
+        LOG("[RED] Unsupported DM_FPS_TARGET=%s; only 30 selects the optimized profile, keeping 60 Hz", target);
     if (!g_hz) LOG("[nvn] 【警告】DM_PRESENT_HZ=0：不限帧率，帧节奏非真机，界面逻辑可能偏离（仅供性能剖析，不能用于判据 / 对拍）");
     const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : scr > 0;
     char name[128]; front_display_refresh(name, sizeof name);
-    if (g_hz_auto) LOG("[nvn] 出图节拍 %.2f Hz，间隔模式 %s（游戏设的出图间隔 %d；屏幕 %s，刷新率 %.2f Hz，目标 %d Hz%s）",
-        dm_pace_hz(mtl_display_refresh(), g_fps_target), g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        *name ? name : "主屏", mtl_display_refresh(), g_fps_target, g_fps_target_opt ? "，60 Hz 晚帧抢救" : "");
-    else LOG("[nvn] 出图节拍 %d Hz，间隔模式 %s（游戏设的出图间隔 %d；%s）", g_hz,
-        g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        e ? "DM_PRESENT_HZ 钉住" : g_fps_target_opt ? "DM_FPS_TARGET=30" : "无窗口，固定 60 Hz");
+    if (g_hz_auto) LOG("[nvn] Present pacing %.2f Hz in %s interval mode (game interval %d; display %s at %.2f Hz, target %d Hz%s)",
+        dm_pace_hz(mtl_display_refresh(), g_fps_target), g_display_mode ? "display" : "game", o->interval,
+        *name ? name : "main display", mtl_display_refresh(), g_fps_target, g_fps_target_opt ? ", 60 Hz late-frame rescue" : "");
+    else LOG("[nvn] Present pacing %d Hz in %s interval mode (game interval %d; %s)", g_hz,
+        g_display_mode ? "display" : "game", o->interval,
+        e ? "pinned by DM_PRESENT_HZ" : g_fps_target_opt ? "DM_FPS_TARGET=30" : "headless fixed 60 Hz");
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);

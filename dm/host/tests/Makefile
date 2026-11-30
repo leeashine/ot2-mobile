@@ -40,10 +40,12 @@ run: $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/
 	$(M3_DIRTY_TEST)
 	$(M3_BINDING_TEST)
 	$(M3_SNAPSHOT_TEST)
+	$(if $(M3_SNAPSHOT_TEST),$(M3_SNAPSHOT_TEST) --images)
 	$(M3_PREDICT_TEST)
 	$(M3_UPLOAD_TEST)
 	DM_GUEST_FILE=0 DM_GUEST_FILE_DIR="$(abspath $(B))" $(B)/t_guest_heap_file
 	DM_GUEST_FILE=1 DM_GUEST_FILE_DIR="$(abspath $(B))" $(B)/t_guest_heap_file
+	DM_GUEST_FILE=1 DM_GUEST_FILE_TEST_LOW_SPACE=1 DM_GUEST_FILE_DIR="$(abspath $(B))" $(B)/t_guest_heap_file
 run: $(B)/t_nro
 run: $(B)/t_uemalloc
 run: $(OT2_MEMORY_TEST)

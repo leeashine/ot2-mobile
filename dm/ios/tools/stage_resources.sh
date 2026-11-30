@@ -4,7 +4,10 @@
 set -eu
 [ "${DM_COPY_GAME_RESOURCES:-YES}" != NO ] || exit 0
 die() { echo "[RED] $*" >&2; exit 1; }
-[ "${PLATFORM_NAME:-}" = iphoneos ] || die 'This game needs a physical iPhone or iPad; choose a device, not a simulator.'
+case "${PLATFORM_NAME:-}" in
+    iphoneos|iphonesimulator) ;;
+    *) die 'Choose an iOS device or simulator destination.' ;;
+esac
 [ -f "${SRCROOT:?}/Gen/resources.env" ] || die 'Missing game resource paths; run build_ipa_from_nsp.py --prepare-xcode first.'
 source "$SRCROOT/Gen/resources.env"
 APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
@@ -19,6 +22,14 @@ case "$DM_RESOURCE_MSLDIR" in b-*)
     V=$(sed -n 's/^#define DMSH_CHAIN "\(.*\)"/\1/p' "$DM_RESOURCE_CHAIN_H")
     [ "$DM_RESOURCE_MSLDIR" = "b-$V" ] || die "The prepared shaders are chain $DM_RESOURCE_MSLDIR, the sources are now at b-$V: prepare the game again (build_ipa_from_nsp.py --prepare-xcode)";;
 esac
+if [ "$PLATFORM_NAME" = iphonesimulator ]; then
+    case "$DM_RESOURCE_MSLDIR" in b-*) ;; *) die 'The simulator currently supports offline NVN shaders only.' ;; esac
+    [ -n "${DM_RESOURCE_MAC_SHADERS:-}" ] && [ -n "${DM_RESOURCE_SIM_SHADERS:-}" ] ||
+        die 'Missing simulator shader source paths: prepare the Xcode project again.'
+    python3 "$SRCROOT/tools/sim_metal.py" "$DM_RESOURCE_MAC_SHADERS" "$DM_RESOURCE_SHADERS" "$DM_RESOURCE_SIM_SHADERS" ||
+        die 'Simulator shader build failed.'
+    DM_RESOURCE_SHADERS=$DM_RESOURCE_SIM_SHADERS
+fi
 echo 'Copy game resources (the first build copies the complete game; later builds sync changes)'
 mkdir -p "$APP/romfs" "$APP/msl/$DM_RESOURCE_MSLDIR"
 /usr/bin/rsync -a --delete -- "$DM_RESOURCE_ROMFS/" "$APP/romfs/"

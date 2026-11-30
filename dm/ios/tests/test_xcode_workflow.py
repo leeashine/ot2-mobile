@@ -19,6 +19,7 @@ import game
 import gen_resources
 import nacp
 import profile_guess
+import sim_metal
 import xcode_projects
 
 
@@ -94,6 +95,7 @@ class XcodePipelineTests(unittest.TestCase):
             register.assert_called_once()
             self.assertEqual(mocks['derive_profile'].call_count, int(derived))
             if graphics == 'nvn':
+                self.assertEqual(Path(environment['MSL_MAC']), root / f'{registered.id}_build/shader/cache')
                 self.assertEqual(mocks['split_shaders'].call_args.args[8], derived)
             else:
                 builder = mocks['build_vk_shaders' if graphics == 'vulkan' else 'build_gl_shaders']
@@ -142,6 +144,11 @@ class ResourceStagingTests(unittest.TestCase):
                     self.assertEqual((app / 'msl' / chain / 'fixture.metallib').read_text(), chain)
                     self.assertEqual([p.name for p in (app / 'msl').iterdir()], [chain])
                     self.assertEqual((app / 'aoc/1/content').read_text(), 'dlc')
+            # OpenGL and Vulkan device libraries cannot be staged as simulator shaders.
+            result = subprocess.run(['bash', str(REPO / 'dm/ios/tools/stage_resources.sh')],
+                                    env=dict(environment, PLATFORM_NAME='iphonesimulator'), capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('offline NVN shaders only', result.stderr)
             # Sources moved to another shader chain since preparing: stop before copying anything.
             arguments = ['gen_resources.py', str(ios), str(romfs), 'marker', str(shaders / 'b-fixture'), 'b-fixture', str(aoc), str(root / 'dd'), str(chain_h)]
             with patch.object(sys, 'argv', arguments):
@@ -163,6 +170,30 @@ class ResourceStagingTests(unittest.TestCase):
             environment.update(DM_COPY_GAME_RESOURCES='NO', PLATFORM_NAME='iphonesimulator')
             result = subprocess.run(['bash', str(REPO / 'dm/ios/tools/stage_resources.sh')], env=environment)
             self.assertEqual(result.returncode, 0)
+
+
+class SimulatorShaderInputsTests(unittest.TestCase):
+    def test_requires_matching_inputs_and_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            mac, device, output = [root / folder / 'b-fixture' for folder in ('cache', 'ios', 'simulator')]
+            for directory in (mac, device):
+                directory.mkdir(parents=True)
+                (directory / 'inputs.tsv').write_text('game\tfixture\ninputs\tdigest\n')
+                (directory / 'sample_b.json').write_text(json.dumps(
+                    {'chain': 'fixture', 'key': 'sample_b', 'bindings': [], 'chain_metal': directory.parent.name}))
+            source = mac / 'sample_b.metal'
+            source.write_text('kernel void sample() {}')
+            (device / 'sample_b.metallib').touch()
+            (device / 'sample_bf.metallib').touch()  # Optional tile variant has no standalone source.
+            libs, _ = sim_metal.shader_inputs(mac, device, output)
+            self.assertEqual([lib.name for lib in libs], ['sample_b.metallib'])
+            self.assertRaises(ValueError, sim_metal.shader_inputs, mac, device, device)
+            source.unlink()
+            self.assertRaisesRegex(ValueError, 'Missing MSL', sim_metal.shader_inputs, mac, device, output)
+            source.write_text('kernel void sample() {}')
+            (device / 'inputs.tsv').write_text('game\tfixture\ninputs\tother\n')
+            self.assertRaisesRegex(ValueError, 'inputs differ', sim_metal.shader_inputs, mac, device, output)
 
 
 if __name__ == '__main__':

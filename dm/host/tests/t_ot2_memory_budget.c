@@ -18,6 +18,8 @@ uint64_t dm_entropy64(void) { return 1; }
 int thr_limit_used(void) { return 0; }
 void guest_clock_read_wait(void) {}
 uint64_t guest_ns(void) { return 0; }
+void dm_host_shutdown(const char *why) { fprintf(stderr, "Unexpected shutdown: %s\n", why); abort(); }
+uint32_t thr_cur_handle(void) { abort(); }
 
 void gate_obs_set(int id, void (*fn)(const uint64_t *)) { (void)id; (void)fn; }
 int gate_obs_present(int id) { (void)id; return 0; }

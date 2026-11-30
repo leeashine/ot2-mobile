@@ -74,7 +74,7 @@ targets:
       ENABLE_BITCODE: NO
       GCC_C_LANGUAGE_STANDARD: gnu11
       HEADER_SEARCH_PATHS: $(SRCROOT)/host $(inherited) $(SRCROOT)/Compat
-      OTHER_CFLAGS: $(inherited) -mcpu=apple-a17   # Apple A17 Pro is the minimum supported iPhone CPU; Xcode 16.4 recognizes this target
+      OTHER_CFLAGS: $(inherited) -mcpu=${DM_IOS_CPU}
       CLANG_ENABLE_OBJC_ARC: YES
       SWIFT_VERSION: "5.0"                         # Launcher.swift (SwiftUI)
       DEBUG_INFORMATION_FORMAT: dwarf

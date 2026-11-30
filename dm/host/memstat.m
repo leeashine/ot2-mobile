@@ -6,7 +6,7 @@
 // measured on Mac, after per-object dedup Σcharged is 2,139 MiB against phys_footprint 2,111 MiB (+1.3%)
 //   Classes: guest (the whole guest address space block, including the SetHeapSize heap, alias, stacks; data read from RomFS through pread also lands here), code (embedded / loaded module images),
 //         malloc (host heap), gpu (IOAccelerator / IOSurface / Metal tagged regions), stack, file (file mappings), other
-//   File-backed heap telemetry: allocated and dirty file bytes, disk free space, process file I/O/page-ins, and mapped external pages. The heap watcher refreshes expensive page state only every 10 seconds.
+//   File-backed heap telemetry: allocated and dirty file bytes, disk free space, process file I/O/page-ins, and mapped external pages. The heap watcher refreshes expensive page state every 10 seconds normally and sooner near the disk margin.
 //   The part where charged ≠ phys_footprint (GPU private memory accounted by IOKit is not in any VM region) is listed separately as "unattributed" = footprint − Σcharged.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -20,9 +20,6 @@
 #include "dm.h"
 
 void svc_guest_range(uint8_t **base, size_t *size);
-int svc_guest_file_stats(uint64_t *allocated, uint64_t *dirty, uint64_t *free_bytes,
-                         uint64_t *read_bytes, uint64_t *written_bytes, uint64_t *pageins,
-                         uint64_t *external);
 enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
 static const char *k_cls[NC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other"};
 
@@ -85,15 +82,15 @@ static void sample(FILE *f, double t, id<MTLDevice> dev) {
         a += sz; continue;
     }
     uint64_t sum = 0; for (int c = 0; c < NC; c++) sum += bill[c];
-    uint64_t gf_alloc = 0, gf_dirty = 0, gf_free = 0, gf_read = 0, gf_written = 0, gf_pageins = 0, gf_external = 0;
-    (void)svc_guest_file_stats(&gf_alloc, &gf_dirty, &gf_free, &gf_read, &gf_written, &gf_pageins, &gf_external);
+    dm_guest_file_stats gf = {0};
+    (void)svc_guest_file_stats(&gf);
     fprintf(f, "%.0f\t%llu\t%llu\t%llu\t%llu\t%llu\t%lld\t%lld", t, fp >> 20, avail >> 20, (unsigned long long)(dev.currentAllocatedSize >> 20),
             vi.internal >> 20, vi.compressed >> 20, (vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed) >> 20,
             (long long)(vi.limit_bytes_remaining >> 20));
     for (int c = 0; c < NC; c++) fprintf(f, "\t%llu/%llu/%llu", virt[c] >> 20, res[c] >> 20, bill[c] >> 20);
     fprintf(f, "\t%llu\t%lld\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20,
-            gf_alloc >> 20, gf_dirty >> 20, gf_free >> 20, gf_read >> 20, gf_written >> 20,
-            (unsigned long long)gf_pageins, gf_external >> 20);
+            gf.allocated >> 20, gf.dirty >> 20, gf.free_bytes >> 20, gf.read_bytes >> 20, gf.written_bytes >> 20,
+            (unsigned long long)gf.pageins, gf.external >> 20);
     fflush(f);
 }
 

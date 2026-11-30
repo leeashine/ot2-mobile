@@ -1,6 +1,8 @@
 // iOS App entry: set the environment (game files, saves, shader libraries), write the host log to Documents/log.txt, create the window (front_ios.m), then run the host's dm_main on a big-stack thread.
 // The game files (RomFS) ship inside the App at <App>/romfs; Documents/romfs placed through the Files app is also accepted (lets you swap them without reinstalling).
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+#include <os/proc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -61,6 +63,20 @@ static int boot_env(void) {
     setenv("DM_ROMFS", romfs.fileSystemRepresentation, 0);
     setenv("DM_SAVE", [doc stringByAppendingPathComponent:@"save"].fileSystemRepresentation, 0);
     setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);
+    setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);
+#if DM_NVN_M3 && !TARGET_OS_SIMULATOR
+    // Reserve 50% of the guest pool for the host, as upstream does. Only
+    // classic Tier 1 on devices can use the file-backed fallback safely.
+    // The simulator can swap through macOS; test file backing explicitly.
+    if (!getenv("DM_GUEST_FILE")) {
+        uint64_t room = os_proc_available_memory(), pool = DM_GAME_APP_POOL;
+        if (room && pool + pool / 2 > room) {
+            id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+            if (gpu && gpu.argumentBuffersSupport == MTLArgumentBuffersTier1)
+                setenv("DM_GUEST_FILE", "1", 0);
+        }
+    }
+#endif
     NSString *dm = [res stringByAppendingPathComponent:@"dm"];
     setenv("DM_NVN_SHMAP", [dm stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 0);
     setenv("DM_MSL_DIR", [res stringByAppendingPathComponent:@"msl"].fileSystemRepresentation, 0);

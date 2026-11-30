@@ -94,7 +94,7 @@ static void check_tier1_arguments(uint8_t *mem) {
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pipeline = [g_dev newRenderPipelineStateWithDescriptor:pd error:&error];
     assert(pipeline && f->arg_len);
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:3 height:1 mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:1 mipmapped:NO];
     td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> output = [g_dev newTextureWithDescriptor:td];
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
@@ -103,7 +103,7 @@ static void check_tier1_arguments(uint8_t *mem) {
 
     mtl_sub_begin();
     g_pass.serial++;
-    RENC enc = [g_cb renderCommandEncoderWithDescriptor:rp];
+    RENC enc = g_enc = enc_r_begin(rp);
     [enc setRenderPipelineState:pipeline];
     S.ubo[1][0] = (p_bind_buf){.addr = (uintptr_t)mem, .size = 16};
     S.ubo[1][1] = (p_bind_buf){.addr = (uintptr_t)mem + 512, .size = 16};
@@ -116,13 +116,95 @@ static void check_tier1_arguments(uint8_t *mem) {
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
     [enc endEncoding];
+    g_enc = nil;
+    // The same immutable argument block must be bound again on a fresh
+    // encoder, even though its buffer and offset match the previous draw.
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    enc = g_enc = enc_r_begin(rp);
+    [enc setRenderPipelineState:pipeline];
+    [enc useResource:m3_buf(b, &metal_off) usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    bind_args(enc, 1, 0, f->ab_buf, f->ab_gpu, f->ab_off, f->rf.abi);
+    [enc setScissorRect:(MTLScissorRect){3, 0, 1, 1}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    g_enc = nil;
     wait_gpu(mtl_sub_commit());
-    const uint8_t expected[12] = {255,0,255,255, 0,255,255,255, 0,255,255,255};
+    const uint8_t expected[16] = {255,0,255,255, 0,255,255,255, 0,255,255,255, 0,255,255,255};
     uint8_t pixels[sizeof expected];
-    [output getBytes:pixels bytesPerRow:sizeof pixels fromRegion:MTLRegionMake2D(0, 0, 3, 1) mipmapLevel:0];
+    [output getBytes:pixels bytesPerRow:sizeof pixels fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
     assert(!memcmp(pixels, expected, sizeof pixels) && g_stat_args_enc - replayed == 2);
     mtl_pool_del(mem);
     mtl_pool_del(mem + 256);
+}
+
+static void check_tier1_argument_slots(void) {
+    const uint32_t colors[2][2] = {{0xff0000ff, 0xff00ff00}, {0xffff0000, 0xffff0000}};
+    tex_t t[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        t[i].serial = nvn_new_serial();
+        t[i].d.format = NVN_FORMAT_RGBA8;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:1 mipmapped:NO];
+        d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> base = [g_dev newTextureWithDescriptor:d]; assert(base);
+        [base replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:colors[i] bytesPerRow:8];
+        serial_put(t[i].serial, base);
+        mtl_reg_tex(8 + i, &t[i], NULL);
+    }
+    const samp_par nearest = {.lod_max = 1, .aniso = 1}, linear = {.minf = 1, .magf = 1, .lod_max = 1, .aniso = 1};
+    mtl_reg_samp(1, &nearest); mtl_reg_samp(2, &linear);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct Args { texture2d<float> tex [[id(0)]]; sampler samp [[id(1)]]; };\n"
+         "vertex float4 vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3.f : -1.f, i == 2 ? 3.f : -1.f, 0, 1); }\n"
+         "fragment float4 fs(constant Args &a [[buffer(0)]]) { return a.tex.sample(a.samp, float2(0.375, 0.5)); }\n"
+        options:nil error:&error];
+    assert(lib);
+    NvShader *sh = [NvShader new];
+    sh->fn = [lib newFunctionWithName:@"fs"]; sh->ae = [sh->fn newArgumentEncoderWithBufferIndex:0];
+    sh->arg_len = sh->ae.encodedLength; sh->rf.nb = 2;
+    sh->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 34, .aid = 0};
+    sh->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SAMP, .reg = 7, .aid = 1};
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = sh->fn;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    assert(ps && sh->arg_len);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:7 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> output = [g_dev newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
+    rp.colorAttachments[0].texture = output; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    mtl_sub_begin(); g_pass.serial++;
+    RENC enc = g_enc = enc_r_begin(rp);
+    [enc setRenderPipelineState:ps];
+    assert(state_op(OP_BIND_TEX, &(p_bind_handles){.stage = 1, .first = 34, .n = 1, .h = {8}}));
+    assert(state_op(OP_BIND_SAMP, &(p_bind_handles){.stage = 1, .first = 7, .n = 1, .h = {1ull << 20}}));
+    uint64_t encoded = g_stat_args_enc;
+    for (unsigned i = 0; i < 7; i++) {
+        if (i == 1) assert(state_op(OP_BIND_TEX, &(p_bind_handles){.stage = 1, .first = 50, .n = 1, .h = {9}}));
+        if (i == 2) assert(state_op(OP_BIND_SAMP, &(p_bind_handles){.stage = 1, .first = 7, .n = 1, .h = {2ull << 20}}));
+        if (i == 3) assert(state_op(OP_BIND_IMG, &(p_bind_handles){.stage = 1, .first = 2, .n = 1, .h = {9}}));
+        if (i == 4) assert(state_op(OP_BIND_SAMP, &(p_bind_handles){.stage = 1, .first = 8, .n = 1, .h = {1ull << 20}}));
+        if (i == 5) assert(state_op(OP_BIND_IMG, &(p_bind_handles){.stage = 1, .first = 2, .n = 1, .h = {0}}));
+        if (i == 6) mtl_reg_tex(8, &t[1], NULL);
+        assert(encode_args(enc, sh, 1, 0));
+        [enc setScissorRect:(MTLScissorRect){i, 0, 1, 1}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [enc endEncoding]; g_enc = nil;
+    wait_gpu(mtl_sub_commit());
+    uint8_t pixels[7][4];
+    [output getBytes:pixels bytesPerRow:sizeof pixels fromRegion:MTLRegionMake2D(0, 0, 7, 1) mipmapLevel:0];
+    for (int i = 0; i < 7; i++) {
+        if (i == 2 || i == 5) {
+            assert(pixels[i][0] >= 191 && pixels[i][0] <= 192 && pixels[i][1] >= 63 && pixels[i][1] <= 64 && pixels[i][2] == 0 && pixels[i][3] == 255);
+        } else assert(!memcmp(pixels[i], &colors[i < 2 ? 0 : 1][0], 4));
+    }
+    assert(g_stat_args_enc - encoded == 5 && "unreferenced texture and sampler slots must not trigger argument encoding");
+    for (int i = 0; i < 2; i++) { mtl_reg_tex(8 + i, NULL, NULL); mtl_tex_release(&t[i]); }
 }
 
 static void check_gpu_indices(uint8_t *mem, size_t page) {
@@ -202,6 +284,19 @@ static void check_linear_stream(uint8_t *mem, size_t bytes) {
     mtl_tex_release(&t);
     nvn_dirty_remove_range(mem);
     mtl_pool_del(mem);
+}
+
+static void sample_linear_args(NvShader *shader, id<MTLComputePipelineState> pipeline, uint8_t *out) {
+    S.tex[5][0] = 8;
+    S.ssbo[5][0] = (p_bind_buf){.addr = (uintptr_t)out, .size = 16};
+    rp_pool_boundary();
+    linear_prepare(shader, 5, nil, 0);
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    CENC enc = enc_c_begin(NULL);
+    enc_c_pso(enc, pipeline);
+    assert(encode_args(enc, shader, 5, 0));
+    enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(4, 1, 1));
+    enc_c_end(enc);
 }
 
 static void check_packaged(uint8_t *mem, size_t bytes) {
@@ -287,6 +382,10 @@ static void check_linear_target_alias(uint8_t *mem, size_t bytes) {
          "kernel void sample_rt(texture2d<float> t [[texture(0)]], device uchar4 *out [[buffer(0)]], "
          "uint i [[thread_position_in_grid]]) { constexpr sampler s(coord::pixel, filter::nearest); "
          "out[i] = uchar4(round(t.sample(s, float2(0.5 + (i & 1), 0.5 + (i >> 1))) * 255.0)); }\n"
+         "\nstruct Bindings { texture2d<float> t [[id(0)]]; device uchar4 *out [[id(1)]]; };\n"
+         "kernel void sample_args(constant Bindings &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
+         "constexpr sampler s(coord::pixel, filter::nearest); "
+         "a.out[i] = uchar4(round(a.t.sample(s, float2(0.5 + (i & 1), 0.5 + (i >> 1))) * 255.0)); }\n"
         options:nil error:&error];
     if (!lib) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
     assert(lib);
@@ -318,6 +417,112 @@ static void check_linear_target_alias(uint8_t *mem, size_t bytes) {
     const uint16_t expected_indices[] = {0, 255, 0, 255};
     assert(!memcmp((const uint8_t *)widened.contents + wide_offset, expected_indices, sizeof expected_indices));
 
+    NvShader *shader = [NvShader new];
+    shader->fn = [lib newFunctionWithName:@"sample_args"];
+    shader->ae = [shader->fn newArgumentEncoderWithBufferIndex:0];
+    shader->arg_len = shader->ae.encodedLength;
+    shader->rf.nb = 2;
+    shader->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0};
+    shader->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
+    id<MTLComputePipelineState> args_ps = [g_dev newComputePipelineStateWithFunction:shader->fn error:&error];
+    assert(args_ps && shader->arg_len);
+
+    // One command buffer: an old sample, ordered buffer writes, then a new
+    // sample of the SAME private texture. An upload submitted before the
+    // main buffer would make either the old or the new sample incorrect.
+    uint8_t *old = mem + 1024, *new = old + 16, *again = new + 16;
+    mtl_sub_begin();
+    sample_linear_args(shader, args_ps, old);
+    mtl_sub_clear_buffer((uintptr_t)mem, 4, blue);
+    mtl_sub_copy((uintptr_t)alias_copy, (uintptr_t)mem + 4, 4);
+    sample_linear_args(shader, args_ps, new);
+    uint64_t uploaded = mtl_upload_bytes();
+    sample_linear_args(shader, args_ps, again);
+    wait_gpu(mtl_sub_commit());
+    const uint32_t all_green[] = {green, green, green, green};
+    const uint32_t after_buffer_write[] = {blue, green, green, green};
+    assert(!memcmp(old, all_green, sizeof all_green));
+    assert(!memcmp(new, after_buffer_write, sizeof after_buffer_write));
+    assert(!memcmp(again, after_buffer_write, sizeof after_buffer_write));
+    assert(mtl_upload_bytes() == uploaded && "unrelated GPU buffer writes must not refresh the shadow again");
+
+    // The next consumer must also observe writes whose fence is already
+    // completed, even though no CPU write fault has occurred.
+    mtl_sub_begin();
+    mtl_sub_clear_buffer((uintptr_t)mem + 4, 4, red);
+    wait_gpu(mtl_sub_commit());
+    mtl_sub_begin();
+    sample_linear_args(shader, args_ps, new);
+    wait_gpu(mtl_sub_commit());
+    const uint32_t after_fence[] = {blue, red, green, green};
+    assert(!memcmp(new, after_fence, sizeof after_fence));
+
+    // The shadow is discardable only after its pool writeback completes.
+    // Rehydration must use the GPU-updated pool, not stale CPU bytes.
+    mtl_sub_begin();
+    id<MTLTexture> before_trim = resolve_view(8);
+    wait_gpu(mtl_sub_commit());
+    g_mem_clock += 35000000000ull;
+    mtl_trim_memory(DISPATCH_MEMORYPRESSURE_WARN);
+    mtl_sub_begin();
+    id<MTLTexture> rehydrated = resolve_view(8);
+    sample_linear_args(shader, args_ps, new);
+    wait_gpu(mtl_sub_commit());
+    assert(rehydrated && rehydrated != before_trim && !memcmp(new, after_fence, sizeof after_fence));
+    memset(&R, 0, sizeof R);
+    memset(&S, 0, sizeof S);
+
+    mtl_reg_tex(8, NULL, NULL);
+    mtl_tex_release(&t);
+    nvn_dirty_remove_range(mem);
+    mtl_pool_del(mem);
+}
+
+static void check_image_retention(uint8_t *mem, size_t bytes) {
+    pool_t pool = {.mem = mem, .size = bytes};
+    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = &pool,
+               .d = {.target = NVN_TEXTURE_TARGET_2D, .flags = NVN_TEXTURE_FLAGS_IMAGE, .format = NVN_FORMAT_RGBA8,
+                     .width = 16, .height = 16, .depth = 1, .levels = 1, .pkg_block_h = 1,
+                     .swizzle = {NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_A}}};
+    nvn_tex_layout(&t.d, &t.L);
+    assert(t.L.size <= bytes);
+    memset(mem, 0, bytes);
+    nvn_dirty_add_range(mem, bytes);
+    mtl_pool_add(mem, bytes);
+    mtl_reg_tex(8, &t, NULL);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct Args { texture2d<float, access::write> image [[id(0)]]; };\n"
+         "kernel void paint(constant Args &a [[buffer(0)]]) { a.image.write(float4(1,0,0,1), uint2(0)); }\n"
+        options:nil error:&error];
+    if (!lib) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+    assert(lib);
+    NvShader *shader = [NvShader new];
+    shader->fn = [lib newFunctionWithName:@"paint"];
+    shader->ae = [shader->fn newArgumentEncoderWithBufferIndex:0];
+    shader->arg_len = shader->ae.encodedLength;
+    shader->rf.nb = 1;
+    shader->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0, .aid = 0, .rw = 1};
+    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:shader->fn error:&error];
+    assert(ps && shader->arg_len == 8);
+    mtl_sub_begin();
+    id<MTLTexture> original = resolve_view(8);
+    assert(original.parentTexture && original.swizzle.red == MTLTextureSwizzleBlue);
+    S.img[5][0] = 8;
+    CENC enc = enc_c_begin(NULL);
+    enc_c_pso(enc, ps);
+    assert(encode_args(enc, shader, 5, 0));
+    enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    enc_c_end(enc);
+    wait_gpu(mtl_sub_commit());
+    assert(texel(original.parentTexture, 0) == 0xff0000ff);
+    g_mem_clock += 31000000000ull;
+    mtl_trim_memory(DISPATCH_MEMORYPRESSURE_WARN);
+    mtl_sub_begin();
+    id<MTLTexture> retained = resolve_view(8);
+    wait_gpu(mtl_sub_commit());
+    assert(retained == original && texel(original.parentTexture, 0) == 0xff0000ff);
     mtl_reg_tex(8, NULL, NULL);
     mtl_tex_release(&t);
     nvn_dirty_remove_range(mem);
@@ -325,10 +530,23 @@ static void check_linear_target_alias(uint8_t *mem, size_t bytes) {
 }
 
 
-int main(void) { @autoreleasepool {
-    setenv("DM_TEST_TIER1", "1", 1);
+int main(int argc, char **argv) { @autoreleasepool {
+    int images = argc == 2 && !strcmp(argv[1], "--images");
+    if (!images) setenv("DM_TEST_TIER1", "1", 1);
+    else unsetenv("DM_TEST_TIER1");
     setenv("DM_TBUF_ALIGN", "256", 1);
     mtl_init();
+    if (images) {
+        if (g_tier1_args) { puts("SKIP: writable texture argument buffers require Tier 2"); return 0; }
+        size_t bytes = 4 * (size_t)getpagesize();
+        uint8_t *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(mem != MAP_FAILED);
+        check_image_retention(mem, bytes);
+        defer_drain();
+        munmap(mem, bytes);
+        puts("PASS: GPU-written packaged image survives pressure and its sampled swizzle is preserved");
+        return 0;
+    }
     test_buffer_abi();
     const tex_t *snapshot = test_retire_texture_snapshot(-1);
     uint64_t serial = snapshot->serial;
@@ -370,11 +588,12 @@ int main(void) { @autoreleasepool {
     uint8_t *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(mem != MAP_FAILED);
     check_tier1_arguments(mem);
+    check_tier1_argument_slots();
     check_gpu_indices(mem, page);
     check_packaged(mem, bytes);
     check_linear_stream(mem, bytes);
     check_linear_target_alias(mem, bytes);
-    puts("PASS: a GPU-cleared linear target mirrors to its pool and preserves untouched pixels after a fenced CPU patch");
+    puts("PASS: linear shadows observe ordered GPU writes, survive CPU patches and rehydrate from the updated pool");
     defer_drain();
     munmap(mem, bytes);
     puts("PASS: Tier 1 binding, ordered index reads, partial mip uploads, and linear streaming verified on Metal");

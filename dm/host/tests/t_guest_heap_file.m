@@ -26,6 +26,7 @@ void guest_clock_read_wait(void) {}
 uint64_t guest_ns(void) { return 0; }
 void dm_ue_memory_report(void) { abort(); }
 uint32_t thr_cur_handle(void) { abort(); }
+void dm_host_shutdown(const char *why) { fprintf(stderr, "Unexpected shutdown: %s\n", why); abort(); }
 
 static uint64_t info(unsigned id) {
     uint64_t regs[31] = {0}; regs[1] = id;
@@ -76,16 +77,50 @@ static uint32_t backing_object(const void *address) {
         depth++;
     }
 }
+static void test_heap_file_guard(void) {
+    assert(heap_file_guard_decide(400, 10, 100, 250, 100, 0, 0) == HEAP_FILE_GUARD_CONTINUE);
+    assert(heap_file_guard_decide(300, 10, 100, 201, 100, 0, 0) == HEAP_FILE_GUARD_REFRESH_DIRTY &&
+           "one byte beyond the stale exposed-peak boundary must refresh dirty state");
+    assert(heap_file_guard_decide(300, 50, 250, 250, 100, 1, 0) == HEAP_FILE_GUARD_CONTINUE);
+    assert(heap_file_guard_decide(300, 200, 250, 250, 100, 1, 0) == HEAP_FILE_GUARD_CONTINUE &&
+           "exactly preserving the configured margin is safe");
+    assert(heap_file_guard_decide(300, 201, 250, 250, 100, 1, 0) == HEAP_FILE_GUARD_STOP_LOW_SPACE);
+    assert(heap_file_guard_decide(300, 60, 100, 250, 100, 1, 0) == HEAP_FILE_GUARD_STOP_LOW_SPACE &&
+           "new exposure during a scan must be treated as potentially dirty");
+    assert(heap_file_guard_decide(50, 0, 0, 0, 100, 1, 0) == HEAP_FILE_GUARD_STOP_LOW_SPACE);
+    assert(heap_file_guard_decide(1, UINT64_MAX, 0, SIZE_MAX, 0, 0, 0) == HEAP_FILE_GUARD_CONTINUE &&
+           "a zero margin explicitly disables the low-space guard");
+    assert(heap_file_guard_decide(UINT64_MAX, 0, 0, 0, 0, 1, 1) == HEAP_FILE_GUARD_STOP_ERROR &&
+           "monitoring errors must stop even when the low-space margin is disabled");
+}
+
 
 int main(void) { @autoreleasepool {
+    test_heap_file_guard();
     const bool file = getenv("DM_GUEST_FILE") && !strcmp(getenv("DM_GUEST_FILE"), "1");
+    const bool low_space = getenv("DM_GUEST_FILE_TEST_LOW_SPACE") != NULL;
     const size_t page = (size_t)getpagesize(), chunk = 64u << 20, opened = chunk + 2 * page;
     if (file) {
         setenv("DM_GUEST_FILE_CHUNK", "64M", 1);
-        setenv("DM_GUEST_FILE_MIN_FREE", "0", 1);
+        setenv("DM_GUEST_FILE_MIN_FREE", low_space ? "17592186044415M" : "0", 1);
     }
     const uint64_t pool = info(I_TotalMem);
-    uint8_t *heap = resize(opened);
+    uint8_t *heap = resize(low_space ? page : opened);
+    dm_guest_file_stats stats;
+    memset(&stats, 0xff, sizeof stats);
+    int active = svc_guest_file_stats(&stats);
+    if (low_space) {
+        assert(file && !active && !file_backed(heap));
+        assert(!stats.allocated && !stats.dirty && !stats.free_bytes && !stats.read_bytes &&
+               !stats.written_bytes && !stats.pageins && !stats.external &&
+               "startup low-space fallback must publish anonymous-mode statistics");
+        puts("PASS: low startup disk space keeps the guest heap anonymous");
+        return 0;
+    }
+    assert(active == file);
+    if (file) assert(stats.free_bytes > 0);
+    else assert(!stats.allocated && !stats.dirty && !stats.free_bytes && !stats.read_bytes &&
+                !stats.written_bytes && !stats.pageins && !stats.external);
     assert(pool == 0x06000000 && info(I_HeapAddr) == (uintptr_t)heap && info(I_HeapSize) == 0x06000000);
     assert(open_heap_size(heap) == opened);
     assert(file_backed(heap) == file && file_backed(heap + chunk - 1) == file && file_backed(heap + chunk) == file &&
@@ -95,21 +130,27 @@ int main(void) { @autoreleasepool {
     assert(!file_backed((void *)(uintptr_t)info(I_StackAddr)) && !file_backed((void *)(uintptr_t)info(I_AliasAddr)));
     assert(heap[0] == 0 && heap[opened - 1] == 0);
     memset(heap, 0x55, page);
+    memset(heap + chunk - page, 0x3a, 2 * page);
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         id<MTLBuffer> direct = [dev newBufferWithBytesNoCopy:heap length:page options:MTLResourceStorageModeShared deallocator:nil];
         id<MTLBuffer> spanning = [dev newBufferWithBytesNoCopy:heap length:opened options:MTLResourceStorageModeShared deallocator:nil];
-        id<MTLBuffer> out = [dev newBufferWithLength:page options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [dev newBufferWithLength:3 * page options:MTLResourceStorageModeShared];
         assert(queue && direct.contents == heap && spanning.contents == heap && out);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
         [enc copyFromBuffer:direct sourceOffset:0 toBuffer:out destinationOffset:0 size:page];
+        [enc copyFromBuffer:spanning sourceOffset:chunk - page toBuffer:out destinationOffset:page size:2 * page];
         [enc fillBuffer:direct range:NSMakeRange(0, page) value:0x6c];
+        [enc fillBuffer:spanning range:NSMakeRange(chunk - page, 2 * page) value:0x7a];
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted);
         const uint8_t *copy = out.contents;
         for (size_t i = 0; i < page; i++) assert(copy[i] == 0x55 && heap[i] == 0x6c);
+        for (size_t i = 0; i < 2 * page; i++)
+            assert(copy[page + i] == 0x3a && heap[chunk - page + i] == 0x7a &&
+                   "one Metal operation must read and write across the backing-file boundary");
     }
     const uint8_t across[] = {0x31, 0x32, 0x33, 0x34};
     memcpy(heap + chunk - 2, across, sizeof across);
