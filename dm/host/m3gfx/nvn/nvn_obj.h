@@ -62,13 +62,20 @@ static inline uint8_t *tex_storage(const tex_t *t) {
     return t && t->pool && t->pool->mem ? t->pool->mem + t->off : NULL;
 }
 static inline int tex_is_packaged(const tex_t *t) { return t->d.pkg_block_h != 0; }
-typedef struct { uint8_t set_levels, set_layers, set_format, set_target; int16_t base_level, nlevels, min_layer, nlayers; uint16_t format, target; } view_t;
+typedef struct {
+    // Keep the view within the 16-byte object used by the guest.
+    uint8_t set_levels:1, set_layers:1, set_format:1, set_target:1;
+    uint8_t set_swizzle:1, set_dsmode:1, dsmode:1;
+    uint16_t swizzle;
+    int16_t base_level, nlevels, min_layer, nlayers;
+    uint16_t format, target;
+} view_t;
 _Static_assert(sizeof(view_t) == 0x10, "OT2 NVNtextureView 实际调用方对象为 16 字节");
 FITS(view_t, NVNtextureView);
 
 // 采样器参数（builder 与对象共用一份）
 // Sampler parameters (one copy shared by builder and object)
-typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func; float lod_min, lod_max, lod_bias, aniso, border[4]; } samp_par;   // 枚举值都 < 256 | Enum values are all < 256
+typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction; float lod_min, lod_max, lod_bias, aniso, border[4]; } samp_par;
 typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                                FITS(samp_builder_t, NVNsamplerBuilder);
 typedef struct { uint32_t magic; samp_par p; } samp_t;                                        FITS(samp_t, NVNsampler);
 
@@ -80,9 +87,12 @@ typedef struct { uint32_t magic; volatile uint32_t *val; } ev_t;                
 
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
-// avail[i]：交换链第 i 张可再次获取的时刻（ns，单调时钟）= 它的显示时刻 + 一个出图周期；pace：本窗口的出图节拍器目标时刻
-// avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; } win_t;   // ticket[i]：第 i 张最近一次出图的票号 | ticket[i]: ticket of the most recent present of image i
+// avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period.
+// pace schedules presents; acquire_pace independently throttles guest frame production for DM_FPS_TARGET.
+typedef struct {
+    uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4];
+    uint64_t presents, avail[4], pace, acquire_pace, ticket[4];
+} win_t;   // ticket[i]: translation-queue job number of image i's most recent present
 FITS(win_t, NVNwindow);
 
 // 命令缓冲：命令写进游戏给的命令内存（AddCommandMemory），句柄 = 段首地址；用完回调游戏补内存
@@ -115,6 +125,7 @@ typedef struct { uint32_t stride, divisor; } vs_st;                             
 // ---------- 命令记录：{op, size（含头，8 对齐）} + 载荷 ----------
 // ---------- Command records: {op, size (including header, aligned to 8)} + payload ----------
 typedef struct { uint32_t op, size; } op_hdr;
+enum { NVN_COMBINED_TEX_SLOTS = 41, NVN_SEP_TEX_SLOT0 = 128, NVN_TEX_SLOTS = 256 };
 enum {
     OP_END, OP_JUMP, OP_BEGIN, OP_CALL,
     OP_SIGNAL_EVENT, OP_REPORT_COUNTER, OP_COPY_B2B, OP_UPDATE_UB,                 // CPU 可见副作用 | CPU-visible side effects
@@ -123,7 +134,7 @@ enum {
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
     OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_COPY_IMAGE_STRIDE,
-    OP_CLEAR_BUFFER, OP_FENCE_SYNC, OP_COUNT_
+    OP_CLEAR_BUFFER, OP_FENCE_SYNC, OP_DEPTH_CLAMP, OP_COUNT_
 };
 // 载荷（紧跟 op_hdr）。贴图 / 程序指针都指向录制时按序号留下的不可变副本（snap_tex / snap_prog），游戏之后改写或重建对象不影响已录的命令
 // Payload (right after op_hdr). Texture / program pointers point to the immutable snapshots kept by serial at record time (snap_tex / snap_prog); later rewrites or rebuilds of the object by the game do not affect recorded commands
@@ -139,7 +150,7 @@ typedef struct { int32_t first, n; uint32_t st[16]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
 typedef struct { int32_t first, n; NVNbufferRange r[16]; } p_bind_vbuf;
 typedef struct { int32_t stage, index; uint64_t addr, size; } p_bind_buf;  // UBO / SSBO
-typedef struct { int32_t stage, first, n; uint64_t h[32]; } p_bind_handles; // 分离贴图 / 采样器句柄 | Separate texture / sampler handles
+typedef struct { int32_t stage, first, n; uint64_t h[32]; } p_bind_handles; // Texture, sampler, or image handles
 typedef struct { int32_t face, value_mask, mask, ref, which; } p_stencil;  // which：0 值掩码 1 写掩码 2 参考值 | which: 0 value mask 1 write mask 2 reference value
 typedef struct { float factor, units, clamp; } p_poly_offset;
 typedef struct { int32_t prim, first, count, base_instance, instances; } p_draw;

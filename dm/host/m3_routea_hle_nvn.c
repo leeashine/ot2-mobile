@@ -23,6 +23,7 @@
 // sync object = submit fence value, and waits are released only after the GPU completes.
 // Every implementation gets a compile-time signature check against the prototypes in nvn_protos.h (NVNboolean parameters are received as uint32_t, only the low 8 bits are looked at).
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
+// DM_NVN_ASYNC_SUBMIT=1 asynchronously replays only copied, self-contained submissions; DM_NVN_SYNC=1 forces synchronous comparison; DM_FPS_TARGET=30 enables 30-FPS guest acquire pacing (an explicit DM_PRESENT_HZ wins).
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
@@ -338,6 +339,9 @@ NVN(nvnDeviceGetImageHandle, NVNimageHandle, const NVNdevice *d, int id) { (void
 // Separate texture / sampler handles: value = descriptor index (the sampler index goes in bit 20 and above, consistent with the bit layout of combined handles)
 NVN(nvnDeviceGetSeparateTextureHandle, NVNseparateTextureHandle, const NVNdevice *d, int id) { (void)d; return (NVNseparateTextureHandle){(uint64_t)id}; }
 NVN(nvnDeviceGetSeparateSamplerHandle, NVNseparateSamplerHandle, const NVNdevice *d, int id) { (void)d; return (NVNseparateSamplerHandle){(uint64_t)id << 20}; }
+NVN(nvnDeviceGetTextureHandle, NVNtextureHandle, const NVNdevice *d, int tex, int samp) {
+    (void)d; return (NVNtextureHandle)((uint64_t)(uint32_t)tex | (uint64_t)(uint32_t)samp << 20);
+}
 NVN(nvnDeviceInstallDebugCallback, void, NVNdevice *d, const PFNNVNDEBUGCALLBACKPROC cb, void *data, uint32_t enable) {
     dev_t_ *o = (dev_t_ *)d; o->dbg_cb = B(enable) ? (void *)cb : NULL; o->dbg_data = data;
 }
@@ -351,6 +355,9 @@ NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float depth) {
     (void)d; (void)depth; LOG("[nvn] DeviceRegisterFastClearDepth 暂不实现"); return 0;
 }
 NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
+
+static void x_drain(void);
+static void x_drain_for(const char *waiter);
 
 // ---------- 内存池 ----------
 // ---------- Memory pools ----------
@@ -669,9 +676,14 @@ NVN(nvnMemoryPoolBuilderSetFlags, void, NVNmemoryPoolBuilder *b, int f) { ((pool
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b;
     pool_t *o = (pool_t *)p;
-    if (g_flag.dbg && o->magic == MAGIC('P', 'O', 'O', 'L')) {
-        atomic_fetch_add(&g_pool_reinit_calls, 1);
-        atomic_fetch_add(&g_pool_reinit_bytes, o->size);
+    int replacing = o->magic == MAGIC('P', 'O', 'O', 'L');
+    if (replacing) {
+        x_drain_for("nvnMemoryPoolInitialize");
+        if (g_flag.dbg) {
+            atomic_fetch_add(&g_pool_reinit_calls, 1);
+            atomic_fetch_add(&g_pool_reinit_bytes, o->size);
+        }
+        if (o->mem) { nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); }
     }
     nvn_shader_pool_unregister(o);
     o->magic = MAGIC('P', 'O', 'O', 'L');
@@ -688,6 +700,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 }
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     pool_t *o = (pool_t *)p;
+    if (o->magic == MAGIC('P', 'O', 'O', 'L')) x_drain_for("nvnMemoryPoolFinalize");
     debug_pool_event(o, 1);
     nvn_shader_pool_unregister(o);
     if (o->mem) { nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); }
@@ -699,21 +712,67 @@ NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) { return ((const pool_t *)
 NVN(nvnMemoryPoolGetSize, size_t, const NVNmemoryPool *p) { return ((const pool_t *)p)->size; }
 NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { return (NVNmemoryPoolFlags)((const pool_t *)p)->flags; }
 
+// The builder and initialized object deliberately have different layouts.
+// Guest ring allocators patch an initialized NVNbuffer directly at +0x18/+0x20.
+typedef struct { NVNdevice *dev; const pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;
+typedef struct { uint32_t magic; const pool_t *pool; uint8_t reserved[8]; int64_t off; uint64_t size; } buf_t;
+FITS(buf_t, NVNbuffer); FITS(buf_builder_t, NVNbufferBuilder);
+_Static_assert(offsetof(buf_t, off) == 0x18, "NVNbuffer guest offset");
+_Static_assert(offsetof(buf_t, size) == 0x20, "NVNbuffer guest size");
+#define BB(b) ((buf_builder_t *)(b))
+#define BF(b) ((const buf_t *)(b))
+NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b) {
+    NVNdevice *dev = BB(b)->dev; memset(b, 0, sizeof(buf_builder_t)); BB(b)->dev = dev;
+}
+NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b, NVNdevice *d) { BB(b)->dev = d; }
+NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b, NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    BB(b)->pool = (const pool_t *)p; BB(b)->off = off; BB(b)->size = n;
+}
+NVN(nvnBufferBuilderGetMemoryOffset, ptrdiff_t, const NVNbufferBuilder *b) { return ((const buf_builder_t *)b)->off; }
+NVN(nvnBufferBuilderGetSize, size_t, const NVNbufferBuilder *b) { return (size_t)((const buf_builder_t *)b)->size; }
+NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) {
+    const buf_builder_t *storage = (const buf_builder_t *)b;
+    memset(buf, 0, sizeof(buf_t));
+    if (!storage->pool || !storage->pool->mem) { LOG("[RED] BufferInitialize: memory pool has no storage"); return 0; }
+    *(buf_t *)buf = (buf_t){MAGIC('B', 'U', 'F', 0), storage->pool, {0}, storage->off, storage->size};
+    return 1;
+}
+NVN(nvnBufferFinalize, void, NVNbuffer *buf) { ((buf_t *)buf)->magic = 0; }
+NVN(nvnBufferMap, void *, const NVNbuffer *buf) {
+    return BF(buf)->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS ? NULL : BF(buf)->pool->mem + BF(buf)->off;
+}
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) {
+    return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off);
+}
+NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *buf) { return (NVNmemoryPool *)BF(buf)->pool; }
+NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *buf) { return (ptrdiff_t)BF(buf)->off; }
+NVN(nvnBufferGetSize, size_t, const NVNbuffer *buf) { return (size_t)BF(buf)->size; }
+// Metal uses the guest's shared pool memory; cache maintenance is not needed.
+NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) { (void)buf; (void)off; (void)n; }
+NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) { (void)buf; (void)off; (void)n; }
+#undef BF
+#undef BB
+
 // ---------- 描述符池 ----------
 // ---------- Descriptor pools ----------
 NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
+    x_drain_for("nvnTexturePoolInitialize");
     *(dpool_t *)tp = (dpool_t){(const pool_t *)p, off, n}; OLOG("TexturePool n=%d", n); mtl_set_tex_pool_n(n); return 1;
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { (void)tp; }
-NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
+NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    (void)tp; x_drain_for("nvnTexturePoolRegisterTexture"); mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v);
+}
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    (void)tp; mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v);
+    (void)tp; x_drain_for("nvnTexturePoolRegisterImage"); mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v);
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     *(dpool_t *)sp = (dpool_t){(const pool_t *)p, off, n}; OLOG("SamplerPool n=%d", n); return 1;
 }
 NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { (void)sp; }
-NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { (void)sp; mtl_reg_samp(id, &((const samp_t *)s)->p); }
+NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) {
+    (void)sp; x_drain_for("nvnSamplerPoolRegisterSampler"); mtl_reg_samp(id, &((const samp_t *)s)->p);
+}
 
 // ---------- 贴图 ----------
 // ---------- Textures ----------
@@ -834,8 +893,6 @@ static const prog_t *snap_prog(const NVNprogram *p) {
     pthread_mutex_unlock(&g_snap_mu);
     return s;
 }
-static void x_drain(void);
-static void x_drain_for(const char *waiter);
 static uint64_t x_fence(void);
 // 对象 Finalize / 换序号前调：本序号的副本退役（按值拷来的同序号对象之后再录会重新取副本）
 // Called before an object is Finalized / changes serial: retire this serial's snapshot (an object with the same serial copied by value takes a new snapshot when recorded later)
@@ -920,8 +977,22 @@ NVN(nvnTextureViewSetLevels, void, NVNtextureView *v, int base, int n) { VW(v)->
 NVN(nvnTextureViewSetLayers, void, NVNtextureView *v, int min, int n) { VW(v)->set_layers = 1; VW(v)->min_layer = min; VW(v)->nlayers = n; }
 NVN(nvnTextureViewSetFormat, void, NVNtextureView *v, NVNformat f) { VW(v)->set_format = 1; VW(v)->format = f; }
 NVN(nvnTextureViewSetTarget, void, NVNtextureView *v, NVNtextureTarget t) { VW(v)->set_target = 1; VW(v)->target = t; }
+NVN(nvnTextureViewSetSwizzle, void, NVNtextureView *v, NVNtextureSwizzle r, NVNtextureSwizzle g, NVNtextureSwizzle b, NVNtextureSwizzle a) {
+    VW(v)->set_swizzle = 1;
+    VW(v)->swizzle = ((uint32_t)r & 7) | ((uint32_t)g & 7) << 3 | ((uint32_t)b & 7) << 6 | ((uint32_t)a & 7) << 9;
+}
+NVN(nvnTextureViewSetDepthStencilMode, void, NVNtextureView *v, NVNtextureDepthStencilMode mode) {
+    VW(v)->set_dsmode = 1;
+    VW(v)->dsmode = mode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL;
+}
 NVN(nvnTextureViewGetLayers, NVNboolean, const NVNtextureView *v, int *min, int *n) {
     const view_t *o = (const view_t *)v; *min = o->min_layer; *n = o->nlayers; return o->set_layers;
+}
+NVN(nvnTextureViewGetLevels, NVNboolean, const NVNtextureView *v, int *base, int *n) {
+    const view_t *o = (const view_t *)v; *base = o->base_level; *n = o->nlevels; return o->set_levels;
+}
+NVN(nvnTextureViewGetTarget, NVNboolean, const NVNtextureView *v, NVNtextureTarget *target) {
+    const view_t *o = (const view_t *)v; *target = (NVNtextureTarget)o->target; return o->set_target;
 }
 NVN(nvnTextureGetViewOffset, ptrdiff_t, const NVNtexture *t, const NVNtextureView *v) {
     const tex_t *o = CTX(t); const view_t *w = (const view_t *)v;
@@ -967,6 +1038,8 @@ NVN(nvnSamplerBuilderSetLodBias, void, NVNsamplerBuilder *b, float v) { SB(b)->l
 NVN(nvnSamplerBuilderSetCompare, void, NVNsamplerBuilder *b, NVNcompareMode m, NVNcompareFunc f) { SB(b)->cmp_mode = m; SB(b)->cmp_func = f; }
 NVN(nvnSamplerBuilderSetBorderColor, void, NVNsamplerBuilder *b, const float *c) { memcpy(SB(b)->border, c, 16); }
 NVN(nvnSamplerBuilderSetMaxAnisotropy, void, NVNsamplerBuilder *b, float v) { SB(b)->aniso = v; }
+NVN(nvnSamplerBuilderSetReductionFilter, void, NVNsamplerBuilder *b, NVNsamplerReduction r) { SB(b)->reduction = (uint8_t)r; }
+NVN(nvnSamplerBuilderGetReductionFilter, NVNsamplerReduction, const NVNsamplerBuilder *b) { return ((const samp_builder_t *)b)->p.reduction; }
 NVN(nvnSamplerBuilderSetLodSnap, void, NVNsamplerBuilder *b, float v) { (void)b; (void)v; }   // Metal 无对应，忽略 | No Metal equivalent, ignored
 NVN(nvnSamplerBuilderGetMinMagFilter, void, const NVNsamplerBuilder *b, NVNminFilter *mi, NVNmagFilter *ma) {
     const samp_par *o = &((const samp_builder_t *)b)->p; *mi = (NVNminFilter)o->minf; *ma = (NVNmagFilter)o->magf;
@@ -978,6 +1051,7 @@ NVN(nvnSamplerInitialize, NVNboolean, NVNsampler *s, const NVNsamplerBuilder *b)
     samp_t *o = (samp_t *)s; o->magic = MAGIC('S', 'M', 'P', 0); o->p = ((const samp_builder_t *)b)->p; return 1;
 }
 NVN(nvnSamplerFinalize, void, NVNsampler *s) { ((samp_t *)s)->magic = 0; }
+NVN(nvnSamplerGetReductionFilter, NVNsamplerReduction, const NVNsampler *s) { return ((const samp_t *)s)->p.reduction; }
 
 // ---------- 程序 ----------
 // ---------- Programs ----------
@@ -985,20 +1059,32 @@ NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
     (void)d; memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
 }
 NVN(nvnProgramFinalize, void, NVNprogram *p) { prog_t *o = (prog_t *)p; snap_drop(&o->snap, o->serial, offsetof(prog_t, serial)); mtl_prog_release(o); o->magic = 0; }
-NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
+static NVNboolean program_set_shaders(NVNprogram *p, int n, const void *stages, size_t stride) {
     prog_t *o = (prog_t *)p;
-    if (n < 0 || n > 6) { LOG("【红】ProgramSetShaders 阶段数 %d", n); return 0; }
+    if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
     snap_drop(&o->snap, o->serial, offsetof(prog_t, serial));
     mtl_prog_release(o);
     o->nstage = n;
-    memcpy(o->sd, sd, n * sizeof *sd);
+    if (n && stride == sizeof(NVNshaderData)) memcpy(o->sd, stages, n * stride);
+    else for (int i = 0; i < n; i++)
+        o->sd[i] = *(const NVNshaderData *)((const uint8_t *)stages + i * stride);
     o->serial = nvn_new_serial();
     if (ot2_nvn_hle_enabled())
         for (int i = 0; i < n; i++)
             nvn_shader_capture_prefix(o->sd[i].data, o->sd[i].control, o->serial, i,
                                       (uintptr_t)p, n);
-    OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
+    OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)o->sd[0].data : 0ull);
     return 1;
+}
+NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
+    return program_set_shaders(p, n, sd, sizeof *sd);
+}
+// NVN 55 adds an 8-byte extension to each stage. Replay identifies the shader
+// from the ordinary data and control sections, as the current NVN backend does.
+typedef struct { NVNshaderData stage; uint64_t extra; } shader_data_ext;
+_Static_assert(sizeof(shader_data_ext) == 0x18, "NVN extended shader stage size");
+NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {
+    return program_set_shaders(p, n, sd, sizeof *sd);
 }
 
 // ---------- 同步 / 事件 ----------
@@ -1155,7 +1241,7 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), ((const queue_builder_t *)b)->dev, 0};
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
-NVN(nvnQueueFinalize, void, NVNqueue *q) { ((queue_t *)q)->magic = 0; }
+NVN(nvnQueueFinalize, void, NVNqueue *q) { x_drain_for("nvnQueueFinalize"); mtl_finish(); ((queue_t *)q)->magic = 0; }
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
@@ -1351,7 +1437,15 @@ NVN(nvnCommandBufferSetViewport, void, NVNcommandBuffer *c, int x, int y, int w,
     r->v[0][4] = 0.f; r->v[0][5] = 1.f;
 }
 NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) { *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
+NVN(nvnCommandBufferSetScissors, void, NVNcommandBuffer *c, int first, int n, const int *r) {
+    if (first == 0 && n > 0) h_nvnCommandBufferSetScissor(c, r[0], r[1], r[2], r[3]);
+    if (first + n > 1) {
+        static _Atomic int warned;
+        if (!atomic_exchange(&warned, 1)) LOG("[RED] SetScissors: classic Metal replay uses only viewport 0");
+    }
+}
 NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
+NVN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t enable) { *REC(c, OP_DEPTH_CLAMP, uint32_t) = B(enable); }
 NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
     const prog_t *snapshot = snap_prog(p);
     if (g_bindtrace) {
@@ -1406,6 +1500,13 @@ static void bind_handles(NVNcommandBuffer *c, int op, int st, int first, int n, 
     if (n < 0 || n > 32) { LOG("【红】绑定句柄数 %d", n); return; }
     p_bind_handles *r = RECN(c, op, p_bind_handles, h, n); r->stage = st; r->first = first; r->n = n; memcpy(r->h, h, 8 * n);
 }
+NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int index, NVNtextureHandle h) {
+    uint64_t value = (uint64_t)h;
+    bind_handles(c, OP_BIND_TEX, st, index, 1, &value);
+}
+NVN(nvnCommandBufferBindTextures, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNtextureHandle *h) {
+    bind_handles(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h);
+}
 // 图像（可写贴图）：句柄 = 贴图池号（GetImageHandle 原样返回；游戏不调 RegisterImage，图像与贴图共用登记）
 // Image (writable texture): handle = texture pool index (GetImageHandle returns it as-is; the game does not call RegisterImage, images and textures share registration)
 NVN(nvnCommandBufferBindImages, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNimageHandle *h) {
@@ -1416,10 +1517,10 @@ NVN(nvnCommandBufferBindImage, void, NVNcommandBuffer *c, NVNshaderStage st, int
     bind_handles(c, OP_BIND_IMG, st, index, 1, &value);
 }
 NVN(nvnCommandBufferBindSeparateTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int index, NVNseparateTextureHandle h) {
-    bind_handles(c, OP_BIND_TEX, st, index, 1, &h.value);
+    bind_handles(c, OP_BIND_TEX, st, NVN_SEP_TEX_SLOT0 + index, 1, &h.value);
 }
 NVN(nvnCommandBufferBindSeparateTextures, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateTextureHandle *h) {
-    bind_handles(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h);
+    bind_handles(c, OP_BIND_TEX, st, NVN_SEP_TEX_SLOT0 + first, n, (const uint64_t *)h);
 }
 NVN(nvnCommandBufferBindSeparateSamplers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateSamplerHandle *h) {
     bind_handles(c, OP_BIND_SAMP, st, first, n, (const uint64_t *)h);
@@ -1432,6 +1533,10 @@ NVN(nvnCommandBufferSetStencilMask, void, NVNcommandBuffer *c, NVNface f, int m)
 NVN(nvnCommandBufferSetStencilRef, void, NVNcommandBuffer *c, NVNface f, int v) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, 0, v, 2}; }
 NVN(nvnCommandBufferSetPolygonOffsetClamp, void, NVNcommandBuffer *c, float fa, float un, float cl) {
     *REC(c, OP_POLY_OFFSET, p_poly_offset) = (p_poly_offset){fa, un, cl};
+}
+// Metal allocates shader scratch storage as part of the pipeline.
+NVN(nvnCommandBufferSetShaderScratchMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    (void)c; (void)p; (void)off; (void)n;
 }
 NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, int first, int n) {
     *REC(c, OP_DRAW, p_draw) = (p_draw){pr, first, n, 0, 1};
@@ -1587,24 +1692,129 @@ typedef struct { const char *who; double comp_ms, period_ms; uint64_t last; doub
 static rt_decl g_rt_main = {"出图线程"}, g_rt_xlat = {"翻译线程"};
 static void set_time_constraint(rt_decl *d, uint64_t period_ns);
 static void rt_comp_tick(rt_decl *d, uint64_t period_ns);
-// ---------- 翻译队列（B 方案第二期）：提交 / 出图 / 设帧号按序排给翻译线程，游戏线程只登记、立刻返回 ----------
-// 游戏逻辑与上一帧的翻译（回放 + Metal 编码）重叠。栅栏值 = 已入队的提交数：Metal 层每次提交恰好 ++g_fence、g_done 只在已提交的命令缓冲
-// 完成时推进，所以等栅栏 f 就是等「f 翻译完且 GPU 做完」——游戏按栅栏回收命令内存、改写对象时翻译线程早已读完。
-// 出图票号换成本队列的任务号：取图处先等该任务执行完，再按它换来的出图线程票号等。设帧号也排队：回放按帧号重置泛光取样等状态，
-// 不能在翻译途中被游戏线程改掉。DM_NVN_SYNC=1：任务在调用线程上当场执行（同一个执行函数），作对照与量测基准。
-// ---------- Translation queue (plan B, phase 2): submit / present / set-frame-number are queued in order to the translation thread; the game thread only records them and returns at once ----------
-// Game logic overlaps the previous frame's translation (replay + Metal encoding). Fence value = number of submits enqueued: the Metal layer does ++g_fence exactly once per submit and g_done advances only when a committed command buffer
-// completes, so waiting for fence f means waiting until "f is translated and the GPU is done"; by the time the game reclaims command memory or rewrites objects by fence, the translation thread has long finished reading them.
-// Present tickets become this queue's job numbers: acquire first waits for that job to run, then waits on the present thread ticket it was swapped for. Setting the frame number is queued too: replay resets bloom sampling and other state by frame number,
-// which must not be changed by the game thread in the middle of translation. DM_NVN_SYNC=1: jobs run in place on the calling thread (the same execution function), as the control and measurement baseline.
+// Replay, present and frame-number changes run in FIFO order on one translation thread.
+// By default SubmitCommands retains the legacy raw-pointer path and waits until replay has
+// consumed caller command memory. DM_NVN_ASYNC_SUBMIT=1 copies only self-contained batches
+// into canonical owned streams; a record that still depends on mutable descriptors or CPU
+// storage stays on the legacy synchronous path. DM_NVN_SYNC=1 remains the comparison mode.
+typedef struct xowned {
+    int n, async_safe;
+    uint64_t *handles;
+    uint8_t **blocks;
+} xowned;
 enum { XJ_SUBMIT, XJ_PRESENT, XJ_FRAME, XJ_WAIT };
-typedef struct { int kind, n; uint64_t *h; const tex_t *tex; double period; int crop[4]; uint64_t frame, sub, wait_fence; } xjob;
+typedef struct {
+    int kind, n; const uint64_t *h; const tex_t *tex; double period; int crop[4];
+    uint64_t frame, sub, wait_fence; xowned *owned;
+} xjob;
 #define XQ 32
 #define XTK 1024
 static xjob g_xq[XQ]; static uint64_t g_xq_in, g_xq_done;   // 入队任务数 / 已执行任务数（任务号从 1 计） | Jobs enqueued / jobs executed (job numbers start at 1)
 static struct { uint64_t job, tk; } g_xtk[XTK];               // 出图任务号 → 出图线程票号 | Present job number -> present thread ticket
 static pthread_mutex_t g_xmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_xcv = PTHREAD_COND_INITIALIZER;
-static int g_x_sync; static pthread_t g_x_thr; static mach_port_t g_x_port;   // 翻译线程（策略读数用） | Translation thread (for policy readings)
+static int g_x_sync, g_x_async; static pthread_t g_x_thr; static mach_port_t g_x_port;   // 翻译线程（策略读数用） | Translation thread (for policy readings)
+static pthread_once_t g_x_cfg_once = PTHREAD_ONCE_INIT;
+static void x_config(void) {
+    const char *sync = getenv("DM_NVN_SYNC"), *async = getenv("DM_NVN_ASYNC_SUBMIT");
+    g_x_sync = sync && atoi(sync) != 0;
+    g_x_async = !g_x_sync && async && atoi(async) != 0;
+}
+static int x_async_submit_on(void) { pthread_once(&g_x_cfg_once, x_config); return g_x_async; }
+typedef struct { uint8_t *p; size_t n, cap; uint64_t steps; int safe, copy; } xflat;
+static void x_owned_free(xowned *o) {
+    if (!o) return;
+    if (o->blocks) for (int i = 0; i < o->n; i++) free(o->blocks[i]);
+    free(o->blocks); free(o->handles); free(o);
+}
+static int x_flat_bytes(xflat *f, const void *p, size_t n) {
+    if (!f->copy) return 1;
+    if (n > SIZE_MAX - f->n) return 0;
+    size_t need = f->n + n;
+    if (need > f->cap) {
+        size_t cap = f->cap ? f->cap : 4096;
+        while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
+        if (cap < need) cap = need;
+        uint8_t *grown = realloc(f->p, cap);
+        if (!grown) return 0;
+        f->p = grown; f->cap = cap;
+    }
+    memcpy(f->p + f->n, p, n); f->n = need; return 1;
+}
+static int x_op_async_safe(uint32_t op) {
+    switch (op) {
+        case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_COPY_B2B: case OP_UPDATE_UB:
+        case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO:
+        case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH:
+        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL:
+        case OP_COPY_B2T: case OP_COPY_T2B: case OP_CLEAR_BUFFER:
+            return 0;
+        default:
+            return op < OP_COUNT_;
+    }
+}
+static int x_flat_walk(xflat *f, const uint8_t *p, unsigned depth) {
+    if (!p || depth >= 32) return 0;
+    for (;;) {
+        if (++f->steps > 4000000) return 0;
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (h.size < sizeof h || (h.size & 7)) return 0;
+        const uint8_t *a = p + sizeof h;
+        if (h.op == OP_END) return 1;
+        if (h.op == OP_BEGIN) { p += h.size; continue; }
+        if (h.op == OP_JUMP) {
+            if (h.size < 16) return 0;
+            memcpy(&p, a, sizeof p);
+            if (!p) return 0;
+            continue;
+        }
+        if (h.op == OP_CALL) {
+            if (h.size < 16) return 0;
+            const uint8_t *target; memcpy(&target, a, sizeof target);
+            if (!x_flat_walk(f, target, depth + 1)) return 0;
+            p += h.size;
+            continue;
+        }
+        if (!x_op_async_safe(h.op)) f->safe = 0;
+        if (!x_flat_bytes(f, p, h.size)) return 0;
+        p += h.size;
+    }
+}
+// Returns 1 for an owned-safe batch, 0 for a valid batch that needs the legacy
+// path, and -1 for malformed control flow. The scan allocates and copies nothing.
+static int x_owned_can_async(int n, const NVNcommandHandle *handles) {
+    if (n < 0 || (n && !handles)) return -1;
+    int safe = 1;
+    for (int i = 0; i < n; i++) {
+        xflat f = {.safe = 1};
+        if (!x_flat_walk(&f, (const uint8_t *)(uintptr_t)handles[i], 0)) return -1;
+        safe &= f.safe;
+    }
+    return safe;
+}
+static xowned *x_owned_build(int n, const NVNcommandHandle *handles) {
+    if (n < 0 || (n && !handles)) return NULL;
+    xowned *o = calloc(1, sizeof *o);
+    if (!o) return NULL;
+    o->n = n; o->async_safe = 1;
+    if (n) {
+        o->handles = calloc((size_t)n, sizeof *o->handles);
+        o->blocks = calloc((size_t)n, sizeof *o->blocks);
+        if (!o->handles || !o->blocks) { x_owned_free(o); return NULL; }
+    }
+    for (int i = 0; i < n; i++) {
+        xflat f = {.safe = 1, .copy = 1};
+        op_hdr end = {OP_END, sizeof end};
+        if (!x_flat_walk(&f, (const uint8_t *)(uintptr_t)handles[i], 0) ||
+            !x_flat_bytes(&f, &end, sizeof end)) {
+            free(f.p); x_owned_free(o); return NULL;
+        }
+        o->blocks[i] = f.p; o->handles[i] = (uintptr_t)f.p;
+        o->async_safe &= f.safe;
+    }
+    return o;
+}
+
 static void x_submit(const uint64_t *h, int n, uint64_t sub) {
     uint64_t t0 = now_ns(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), i0, y0, s0 = thr_sys_ns(); thr_counts(&i0, &y0);
     mtl_sub_begin();
@@ -1622,7 +1832,7 @@ static void x_submit(const uint64_t *h, int n, uint64_t sub) {
     atomic_fetch_add(&g_sub_instr, di); atomic_fetch_add(&g_cum_sub_instr, di);
 }
 static void x_run(const xjob *j, uint64_t job) {
-    if (j->kind == XJ_SUBMIT) { x_submit(j->h, j->n, j->sub); free(j->h); }
+    if (j->kind == XJ_SUBMIT) x_submit(j->h, j->n, j->sub);
     else if (j->kind == XJ_PRESENT) { uint64_t tk = mtl_present(j->tex, j->period, j->crop); pthread_mutex_lock(&g_xmu); g_xtk[job % XTK].job = job; g_xtk[job % XTK].tk = tk; pthread_mutex_unlock(&g_xmu); }
     else if (j->kind == XJ_WAIT) {
         nvn_sync_trace_mark("XJ_WAIT", "enter", job, j->wait_fence);
@@ -1630,11 +1840,11 @@ static void x_run(const xjob *j, uint64_t job) {
         nvn_sync_trace_mark("XJ_WAIT", "exit", job, j->wait_fence);
     } else {
         mtl_set_frame(j->frame);
-        // 翻译线程与游戏主线程同级：时间约束（实时）线程，周期 = 出图周期，计算量按本线程每帧 CPU 的 p90 自动声明（同取图处的主线程；确定性时钟下不声明）
-        // The translation thread has the same standing as the game main thread: a time-constraint (real-time) thread, period = present period, computation declared automatically from the p90 of this thread's per-frame CPU (same as the acquire thread; not declared under deterministic clock)
+        // The translation thread has the same standing as the game main thread: a time-constraint thread whose declared computation follows its measured per-frame CPU.
         uint64_t pn = (uint64_t)(j->period * 1e9); static uint64_t rt_p;
         if (!g_x_sync && !dm_detclock_enabled()) { if (pn && rt_p != pn) { rt_p = pn; set_time_constraint(&g_rt_xlat, pn); } rt_comp_tick(&g_rt_xlat, pn); }
     }
+    x_owned_free(j->owned);
 }
 static void *x_thread(void *a) {
     (void)a; pthread_setname_np("nvn-translate"); mtl_worker_trace_enter("nvn-translate"); g_x_port = pthread_mach_thread_np(pthread_self());
@@ -1652,10 +1862,11 @@ static void *x_thread(void *a) {
     return NULL;
 }
 static void x_start(void) {
-    const char *e = getenv("DM_NVN_SYNC"); g_x_sync = e && atoi(e);
+    pthread_once(&g_x_cfg_once, x_config);
     if (g_x_sync) { LOG("[nvn] DM_NVN_SYNC=1：翻译在提交线程上同步做（对照档）"); return; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0); pthread_attr_setstacksize(&at, 8 << 20);
-    pthread_t t; if (pthread_create(&g_x_thr, &at, x_thread, NULL)) { LOG("【红】翻译线程起不来，改为同步翻译"); g_x_sync = 1; } else LOG("[nvn] 翻译线程已起：提交 / 出图在翻译线程上按序执行（队列 %d 项）", XQ);
+    if (pthread_create(&g_x_thr, &at, x_thread, NULL)) { LOG("【红】翻译线程起不来，改为同步翻译"); g_x_sync = 1; }
+    else LOG("[nvn] 翻译线程已起：提交 / 出图在翻译线程上按序执行（队列 %d 项，owned submit %s）", XQ, g_x_async ? "on" : "off");
     pthread_attr_destroy(&at);
 }
 static void bind_command_fences(const uint8_t *p, uint64_t submit, unsigned depth) {
@@ -1757,14 +1968,23 @@ NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *sync) {
 }
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     uint64_t t = nvn_sync_trace_begin("nvnQueueSubmitCommands", q, 0, n > 0 ? (uint64_t)n : 0);
+    int async = x_async_submit_on(), can_async = async ? x_owned_can_async(n, h) : 0;
+    xowned *owned = can_async > 0 ? x_owned_build(n, h) : NULL;
+    if (async && can_async == 0) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_NVN_ASYNC_SUBMIT：含可变描述符或 CPU 存储引用的提交保留同步原始命令路径");
+    } else if (async && (can_async < 0 || !owned)) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) LOG("【红】DM_NVN_ASYNC_SUBMIT：命令扫描或复制失败，本次保留同步原始命令路径");
+    }
     gfx_enter();
     ((queue_t *)q)->submits++;
-    xjob j = {XJ_SUBMIT, n, n > 0 ? malloc((size_t)n * sizeof *h) : NULL};   // 句柄数组是游戏的，入队时拷一份 | The handle array belongs to the game; copy it when enqueuing
-    if (n > 0) memcpy(j.h, h, (size_t)n * sizeof *h);
+    xjob j = {.kind = XJ_SUBMIT, .n = n, .h = owned ? owned->handles : (const uint64_t *)h, .owned = owned};
     uint64_t job = x_push(&j);
     gfx_leave();
-    nvn_sync_trace_mark("nvnQueueSubmitCommands", "enqueued-job-submit", job, j.sub);
-    nvn_sync_trace_end("nvnQueueSubmitCommands", t, "enqueued", job);
+    nvn_sync_trace_mark("nvnQueueSubmitCommands", owned ? "enqueued-owned-submit" : "enqueued-job-submit", job, j.sub);
+    if (!owned) x_wait(job, "nvnQueueSubmitCommands");
+    nvn_sync_trace_end("nvnQueueSubmitCommands", t, owned ? "owned" : "translated", job);
 }
 
 // 只影响 GPU 状态 / 只在 GPU 上执行的命令：空设备只计数（跳板已计）。
@@ -1786,7 +2006,6 @@ static const char *const g_nops[] = {
                                    // The translation layer has only one Metal queue (all game frames and presents are submitted to it): Metal 4 sets a barrier at the start of each encoder that "waits for all previous stages on the queue",
                                    // and on the legacy API (iOS 18) resources are all tracked and argument block references are useResource one by one, so Metal guarantees read/write order. Both paths are already ordered, so a no-op is correct.
                                    // This assumes a single queue: if a second one is ever added (e.g. async compute), this must become a real wait
-    "nvnCommandBufferSetShaderScratchMemory",
     "nvnCommandBufferPushDebugGroupDynamic",
     "nvnCommandBufferPopDebugGroup",
     "nvnCommandBufferInsertDebugMarkerDynamic",
@@ -1859,6 +2078,7 @@ NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
 }
 static void trow(uint64_t f, const char *name, double v);
 static void sleep_until_ns(uint64_t dl);
+static int g_fps_target_opt;
 static uint64_t present_period(const win_t *o);
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // 宿主 hle_thread.c 提供真值；图形单测里为 0 | The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
@@ -1872,24 +2092,40 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     uint64_t trace = nvn_sync_trace_begin("nvnWindowAcquireTexture", s, 0, 0);
     *idx = o->ntex ? o->next++ % o->ntex : 0;
     nvn_sync_trace_mark("nvnWindowAcquireTexture", "selected", (uint64_t)*idx, (uint64_t)o->ntex);
-    // 垂直同步阻塞在这里（真机 NVN：交换链里的贴图都在等显示时，等下一张被释放），不在出图里——游戏常持锁调出图
-    // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
-    uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0;
-    if (!dm_detclock_enabled()) {   // 取图线程登记为时间约束线程（不再只在「来早了」时才登记：热态一直落后时也要声明） | Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
-        static uint64_t rt_period; uint64_t period = present_period(o);
+    // Vsync blocks at acquire, not present. DM_FPS_TARGET=30 adds a per-window
+    // guest-production deadline; the display link remains at 60 Hz so a late
+    // frame can use the next refresh instead of waiting for another 30-Hz slot.
+    int deterministic = dm_detclock_enabled();
+    uint64_t period = present_period(o);
+    uint64_t image_at = *idx < 4 ? o->avail[*idx] : 0;
+    uint64_t now = deterministic ? guest_ns() : now_ns();
+    uint64_t at = image_at;
+    if (!deterministic && g_fps_target_opt && o->acquire_pace > at) at = o->acquire_pace;
+    uint64_t wait = at > now ? at - now : 0, pace_begin = now_ns();
+    if (!deterministic) {
+        static uint64_t rt_period;
         if (period && rt_period != period) { rt_period = period; set_time_constraint(&g_rt_main, period); }
         rt_comp_tick(&g_rt_main, period);
-        if (mtl_link_active()) { if (!mtl_link_wait_tick(period ? 2 * period : 33333333ull) && wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
-        else if (wait) sleep_until_ns(at);
-    } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
-               // 机器满载时帧只会更慢、后台得到的墙钟只会更多，所以「消息后第 N 帧」截到的画面与负载无关
-               // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
+        if (mtl_link_active()) {
+            int tick = mtl_link_wait_tick(period ? 2 * period : 33333333ull);
+            while (tick && g_fps_target_opt && at > now_ns())
+                tick = mtl_link_wait_tick(period ? 2 * period : 33333333ull);
+            if (!tick && at > now_ns()) sleep_until_ns(at);
+        } else if (wait) sleep_until_ns(at);
+        uint64_t paced = now_ns();
+        if (g_fps_target_opt && period) {
+            uint64_t next = o->acquire_pace ? o->acquire_pace + period : paced + period;
+            uint64_t rescue = 1000000000ull / 60;
+            if (next < paced + rescue) next = paced + rescue;
+            o->acquire_pace = next;
+        }
+    } else {
         static int pace = -1; static uint64_t step, last;
         if (pace < 0) { const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK"); step = d ? strtoull(d, 0, 0) : 0; pace = e && atoi(e) && step; }
         if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
     }
     nvn_sync_trace_mark("nvnWindowAcquireTexture", "paced", (uint64_t)*idx, wait);
-    g_acq_wait_ns += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
+    g_acq_wait_ns += now_ns() - pace_begin; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
     // 该张上一次出图还没被出图线程处理完（显示跟不上、落后一整轮交换链）：等它归还，再交给游戏画
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
@@ -2119,40 +2355,40 @@ static void sleep_until_ns(uint64_t dl) {   // 单调时钟上的绝对时刻 | 
     uint64_t now = now_ns(); if (dl <= now) return;
     mach_wait_until(mach_absolute_time() + (dl - now) * tb.denom / tb.numer);
 }
-// 出图固定 60 Hz：自适应机制在 24/24 份真机日志第 60 帧退档且不再回升，本期先以 60 帧为硬底。
-// DM_PRESENT_HZ=0（不限帧率）只作显式的性能剖析开关：游戏部分界面逻辑按帧计数（同存档不限帧率时
-// SaveIndicatorPanel 4181 条、限 60 帧时 0 条，与真值一致），不限帧率在语义上是错的跑法，不能作判据 / 对拍 / 缺省。单测用 nvn_present_config 直接设
-// Present is fixed at 60 Hz: the adaptive mechanism stepped down at frame 60 in 24/24 real-device logs and never came back up, so for this phase 60 fps is the hard floor.
-// DM_PRESENT_HZ=0 (uncapped frame rate) serves only as an explicit performance profiling switch: some of the game's UI logic counts frames (with the same save, uncapped gives
-// 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
-static int g_hz = -1, g_display_mode, g_hz_auto;   // g_hz_auto：有窗口、没用 DM_PRESENT_HZ 钉住——帧率跟着窗口所在屏的刷新率取整除档（每帧重读，换屏即换） | g_hz_auto: has a window and not pinned by DM_PRESENT_HZ; the frame rate takes the evenly dividing tier of the refresh rate of the screen the window is on (re-read every frame, changes with the screen)
-void nvn_present_config(int hz, int display_mode) { g_hz = hz; g_display_mode = display_mode; g_hz_auto = 0; }
+// The default remains the established 60-Hz profile. DM_FPS_TARGET=30 is an
+// opt-in frame-production target; an explicit DM_PRESENT_HZ always wins.
+// The renderer's display link intentionally remains at 60 Hz for late-frame rescue.
+static int g_hz = -1, g_display_mode, g_hz_auto;
+static int g_fps_target = 60;
+void nvn_present_config(int hz, int display_mode) {
+    g_hz = hz; g_display_mode = display_mode; g_hz_auto = 0;
+    g_fps_target = hz > 0 ? hz : 60; g_fps_target_opt = 0;
+}
 double front_display_refresh(char *name, size_t n);
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
-    // 有窗口仍缺省 display 间隔模式；无窗口缺省 game 模式。环境变量可覆盖固定 60 Hz。
-    // With a window the default is still display interval mode; without a window the default is game mode. Environment variables can override the fixed 60 Hz.
     int scr = mtl_display_hz();
-    const char *e = getenv("DM_PRESENT_HZ"); g_hz = e ? atoi(e) : 60; g_hz_auto = !e && scr > 0;
+    const char *e = getenv("DM_PRESENT_HZ"), *target = getenv("DM_FPS_TARGET");
+    g_fps_target_opt = !e && target && atoi(target) == 30;
+    g_fps_target = g_fps_target_opt ? 30 : 60;
+    g_hz = e ? atoi(e) : g_fps_target;
+    g_hz_auto = !e && scr > 0;
+    if (target && !e && !g_fps_target_opt)
+        LOG("[nvn] 【警告】DM_FPS_TARGET=%s 不支持；仅 30 为优化档，保留 60 Hz", target);
     if (!g_hz) LOG("[nvn] 【警告】DM_PRESENT_HZ=0：不限帧率，帧节奏非真机，界面逻辑可能偏离（仅供性能剖析，不能用于判据 / 对拍）");
-    // 剪口（有意偏离原版行为）：DM_PRESENT_INTERVAL=display 时不按游戏设的出图间隔，每个节拍出一帧，
-    // 固定 60 帧硬底；逻辑 25 拍不变，且客户端按帧计数的界面逻辑不受影响——
-    // 同存档同输入下两模式 UI 消息流逐条一致。证明（选角前）：r9 game / display 60 ×3 / display 120 ×2 共 6 组 uicmp 一致
-    // （存档指示按时序竞态豁免），关键消息时刻差在 game 自身噪声带内；进局后的证明尚缺，待动作脚本覆盖
-    // Cut (intentional deviation from the original game's behavior): with DM_PRESENT_INTERVAL=display the present interval set by the game is not followed and one frame is presented per display-link tick,
-    // with a fixed hard floor of 60 fps; the logic stays at 25 ticks, and the client's frame-counted UI logic is unaffected -
-    // with the same save and the same input, the UI message streams of the two modes match message by message. Proof (before character select): r9 game / display 60 ×3 / display 120 ×2, 6 groups in total, uicmp consistent
-    // (the save indicator is exempted as a timing race), and the timing differences of key messages are within game mode's own noise band; proof after entering a run is still missing, pending action script coverage
     const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : scr > 0;
     char name[128]; front_display_refresh(name, sizeof name);
-    if (g_hz_auto) LOG("[nvn] 出图节拍 %.2f Hz，间隔模式 %s（游戏设的出图间隔 %d；屏幕 %s，刷新率 %.2f Hz，取整除的一档）", dm_pace_hz(mtl_display_refresh(), 60), g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        *name ? name : "主屏", mtl_display_refresh());
-    else LOG("[nvn] 出图节拍 %d Hz，间隔模式 %s（游戏设的出图间隔 %d；%s）", g_hz, g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        e ? "DM_PRESENT_HZ 钉住" : "无窗口，固定 60 Hz");
+    if (g_hz_auto) LOG("[nvn] 出图节拍 %.2f Hz，间隔模式 %s（游戏设的出图间隔 %d；屏幕 %s，刷新率 %.2f Hz，目标 %d Hz%s）",
+        dm_pace_hz(mtl_display_refresh(), g_fps_target), g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
+        *name ? name : "主屏", mtl_display_refresh(), g_fps_target, g_fps_target_opt ? "，60 Hz 晚帧抢救" : "");
+    else LOG("[nvn] 出图节拍 %d Hz，间隔模式 %s（游戏设的出图间隔 %d；%s）", g_hz,
+        g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
+        e ? "DM_PRESENT_HZ 钉住" : g_fps_target_opt ? "DM_FPS_TARGET=30" : "无窗口，固定 60 Hz");
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
-    int itv = g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; double hz = g_hz_auto ? dm_pace_hz(mtl_display_refresh(), 60) : g_hz;   // 省电模式的 30 帧由显示节拍决定，这里照旧按 60 档（60 / 120 Hz 屏与原先逐字相同） | Power saving 30 fps is determined by display pacing; here the 60 tier is used as before (identical to before on 60 / 120 Hz screens)
+    int itv = g_display_mode ? 1 : o->interval > 0 ? o->interval : 1;
+    double hz = g_hz_auto ? dm_pace_hz(mtl_display_refresh(), g_fps_target) : g_hz;
     return hz > 0 ? (uint64_t)(itv * 1e9 / hz) : 0;
 }
 int (*g_nvn_loadscreen_up)(void);   // 宿主登记：读取画面此刻是否开着（diag.c 订阅界面消息时填；图形单测里为空 = 不设闸） | host registration: whether the loading screen is up right now (filled in when diag.c subscribes to UI messages; null in graphics unit tests = no gate)

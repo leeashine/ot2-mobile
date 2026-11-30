@@ -4,10 +4,16 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <unistd.h>
-#include <unistd.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/mount.h>
+#include <TargetConditionals.h>
 #include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <mach/mach.h>
 
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
@@ -18,6 +24,8 @@
 #define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
 static uint8_t *g_as;              // ASLR region base = the whole block
 static uint8_t *g_heap; static size_t g_heap_cur, g_heap_cap;
+static _Atomic size_t g_heap_file_peak;
+static _Atomic int g_heap_file;
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
 int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
 static uint8_t *g_alias; static size_t g_alias_cap;
@@ -26,9 +34,210 @@ static uint8_t *g_stack; static size_t g_stack_cap;
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < RESERVE; }
 
+// Based on nxnative's guest-file mapping (upstream/main 42323ea, MIT).
+// Only the heap is file-backed here. Separately mapped sparse files remain one
+// contiguous guest range; stacks and aliases keep their anonymous backing.
+// No range is punched or locked: shrinking only closes access, and regrowth
+// explicitly clears bytes that were exposed before.
+#define HEAP_FILE_MAX 1024
+#define HEAP_FILE_CHUNK_MIN ((size_t)64 << 20)
+#define HEAP_FILE_CHUNK_MAX ((size_t)1 << 30)
+static int g_heap_files[HEAP_FILE_MAX];
+static int g_heap_file_n;
+static size_t g_heap_file_chunk;
+static uint64_t g_heap_file_min_free;
+static _Atomic uint64_t g_heap_file_allocated, g_heap_file_dirty, g_heap_file_free;
+static _Atomic uint64_t g_heap_file_read, g_heap_file_written, g_heap_file_pageins, g_heap_file_external;
+int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);   // libproc.h is absent from the iOS SDK
+
+static uint64_t heap_file_env_size(const char *name, uint64_t fallback, uint64_t min, uint64_t max) {
+    const char *s = getenv(name);
+    if (!s || !*s) return fallback;
+    errno = 0; char *end = NULL; unsigned long long raw = strtoull(s, &end, 0); unsigned shift = 0;
+    if (end && (*end == 'K' || *end == 'k')) { shift = 10; end++; }
+    else if (end && (*end == 'M' || *end == 'm')) { shift = 20; end++; }
+    else if (end && (*end == 'G' || *end == 'g')) { shift = 30; end++; }
+    if (errno || !end || *end || raw > (UINT64_MAX >> shift))
+        die("%s=%s is not a byte size (use bytes or a whole K, M, or G value)", name, s);
+    uint64_t value = (uint64_t)raw << shift;
+    if (value < min || value > max || (value && (value & ((1u << 20) - 1))))
+        die("%s=%s must be between %llu and %llu MiB in whole MiB units", name, s,
+            (unsigned long long)(min >> 20), (unsigned long long)(max >> 20));
+    return value;
+}
+
+#if TARGET_OS_IPHONE
+static int heap_file_protection_ok(int fd, char *why, size_t nwhy) {
+    int before = fcntl(fd, F_GETPROTECTIONCLASS), after = before, err = 0;
+    if (before != 3 && before != 4) {
+#ifdef F_SETPROTECTIONCLASS
+        if (fcntl(fd, F_SETPROTECTIONCLASS, 3)) err = errno;
+        after = fcntl(fd, F_GETPROTECTIONCLASS);
+#else
+        err = ENOTSUP;
+#endif
+    }
+    if (after == 3 || after == 4) return 1;
+    snprintf(why, nwhy, "protection class %d cannot be made lock-safe (now %d, errno %d)", before, after, err);
+    return 0;
+}
+#endif
+
+static void heap_files_restore_anonymous(int made) {
+    for (int i = 0; i < made; i++) if (g_heap_files[i] >= 0) close(g_heap_files[i]);
+    g_heap_file_n = 0; g_heap_file = 0;
+    atomic_store(&g_heap_file_allocated, 0); atomic_store(&g_heap_file_dirty, 0);
+    atomic_store(&g_heap_file_free, 0); atomic_store(&g_heap_file_read, 0);
+    atomic_store(&g_heap_file_written, 0); atomic_store(&g_heap_file_pageins, 0);
+    atomic_store(&g_heap_file_external, 0);
+    if (mmap(g_heap, g_heap_cap, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != g_heap)
+        die("cannot restore anonymous guest heap after file-backing failure (errno %d)", errno);
+}
+
+static uint64_t heap_file_dirty_bytes(unsigned char *vec, size_t page) {
+    size_t peak = atomic_load(&g_heap_file_peak);
+    if (!peak) return 0;
+    size_t span = (peak + page - 1) & ~(page - 1);
+    if (mincore(g_heap, span, (char *)vec)) return UINT64_MAX;
+    uint64_t pages = 0;
+    for (size_t i = 0; i < span / page; i++) pages += !!(vec[i] & MINCORE_MODIFIED);
+    return pages * page;
+}
+
+static void *heap_file_watch(void *unused) {
+    (void)unused;
+    const double G = 1073741824.0; const size_t page = (size_t)getpagesize();
+    unsigned char *vec = malloc((g_heap_cap + page - 1) / page);
+    if (!vec && g_heap_file_min_free) {
+        LOG("[RED] [mem] guest heap file: cannot allocate the disk-margin page map; stopping safely");
+        _exit(87);
+    }
+    uint64_t dirty = 0;
+    for (unsigned sec = 1;; sec++) {
+        sleep(1);
+        if (sec == 1 || sec % 10 == 1) {
+            dirty = vec ? heap_file_dirty_bytes(vec, page) : 0;
+            if (dirty == UINT64_MAX) {
+                LOG("[RED] [mem] guest heap file: cannot count dirty pages (errno %d); stopping safely", errno);
+                _exit(87);
+            }
+            atomic_store(&g_heap_file_dirty, dirty);
+        }
+        struct statfs fs;
+        if (fstatfs(g_heap_files[0], &fs)) {
+            LOG("[RED] [mem] guest heap file: cannot read free disk space (errno %d); stopping safely", errno);
+            _exit(87);
+        }
+        uint64_t free_bytes = fs.f_bavail > 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
+        atomic_store(&g_heap_file_free, free_bytes);
+        if (g_heap_file_min_free && (free_bytes < dirty || free_bytes - dirty < g_heap_file_min_free)) {
+            LOG("[RED] [mem] guest heap file: %.2f GiB free, with %.2f GiB still dirty, leaves less than the %.2f GiB safety margin; stopping",
+                free_bytes / G, dirty / G, g_heap_file_min_free / G);
+            _exit(87);
+        }
+        if (sec % 10) continue;
+        uint64_t allocated = 0;
+        for (int i = 0; i < g_heap_file_n; i++) {
+            struct stat st;
+            if (fstat(g_heap_files[i], &st)) {
+                LOG("[RED] [mem] guest heap file: cannot read file %d allocation (errno %d); stopping safely", i, errno);
+                _exit(87);
+            }
+            allocated += (uint64_t)st.st_blocks * 512;
+        }
+        struct rusage_info_v4 ru; memset(&ru, 0, sizeof ru);
+        int have_ru = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
+        task_vm_info_data_t vi; memset(&vi, 0, sizeof vi); mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        (void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &count);
+        atomic_store(&g_heap_file_allocated, allocated);
+        atomic_store(&g_heap_file_read, have_ru ? ru.ri_diskio_bytesread : 0);
+        atomic_store(&g_heap_file_written, have_ru ? ru.ri_logical_writes : 0);
+        atomic_store(&g_heap_file_pageins, have_ru ? ru.ri_pageins : 0);
+        atomic_store(&g_heap_file_external, vi.external);
+        if (sec % 30 == 0)
+            LOG("[mem] guest heap file: %.2f GiB disk, %.2f GiB dirty, %.2f GiB file pages; process read %.2f GiB, wrote %.2f GiB, %llu page-ins; %.2f GiB free",
+                allocated / G, dirty / G, vi.external / G,
+                atomic_load(&g_heap_file_read) / G, atomic_load(&g_heap_file_written) / G,
+                (unsigned long long)atomic_load(&g_heap_file_pageins), free_bytes / G);
+    }
+    return NULL;
+}
+
+int svc_guest_file_stats(uint64_t *allocated, uint64_t *dirty, uint64_t *free_bytes,
+                         uint64_t *read_bytes, uint64_t *written_bytes, uint64_t *pageins,
+                         uint64_t *external) {
+    if (allocated) *allocated = atomic_load(&g_heap_file_allocated);
+    if (dirty) *dirty = atomic_load(&g_heap_file_dirty);
+    if (free_bytes) *free_bytes = atomic_load(&g_heap_file_free);
+    if (read_bytes) *read_bytes = atomic_load(&g_heap_file_read);
+    if (written_bytes) *written_bytes = atomic_load(&g_heap_file_written);
+    if (pageins) *pageins = atomic_load(&g_heap_file_pageins);
+    if (external) *external = atomic_load(&g_heap_file_external);
+    return g_heap_file;
+}
+
+static void map_guest_heap_file(void) {
+    const char *mode = getenv("DM_GUEST_FILE");
+    if (!mode || strcmp(mode, "1")) return;
+    const char *dir = getenv("DM_GUEST_FILE_DIR");
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    size_t chunk = (size_t)heap_file_env_size("DM_GUEST_FILE_CHUNK", HEAP_FILE_CHUNK_MAX,
+                                              HEAP_FILE_CHUNK_MIN, HEAP_FILE_CHUNK_MAX);
+    g_heap_file_min_free = heap_file_env_size("DM_GUEST_FILE_MIN_FREE", (uint64_t)2 << 30, 0, UINT64_MAX);
+    int count = (int)((g_heap_cap + chunk - 1) / chunk);
+    if (count < 1 || count > HEAP_FILE_MAX)
+        die("DM_GUEST_FILE_CHUNK needs %d files for a %#zx-byte heap; limit is %d", count, g_heap_cap, HEAP_FILE_MAX);
+    for (int i = 0; i < HEAP_FILE_MAX; i++) g_heap_files[i] = -1;
+
+    char why[512] = "", path[PATH_MAX]; int made = 0;
+    struct statfs fs; memset(&fs, 0, sizeof fs);
+    for (int i = 0; i < count; i++) {
+        int n = snprintf(path, sizeof path, "%s%sdm-heap-%d-%d.XXXXXX", dir,
+                         dir[strlen(dir) - 1] == '/' ? "" : "/", (int)getpid(), i);
+        if (n < 0 || (size_t)n >= sizeof path) { snprintf(why, sizeof why, "backing directory path is too long"); break; }
+        int fd = mkstemp(path);
+        if (fd < 0) { snprintf(why, sizeof why, "cannot create chunk %d in %s (errno %d)", i, dir, errno); break; }
+        g_heap_files[i] = fd; made++;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC)) { snprintf(why, sizeof why, "cannot make chunk %d close-on-exec (errno %d)", i, errno); unlink(path); break; }
+        if (unlink(path)) { snprintf(why, sizeof why, "cannot unlink empty chunk %d (errno %d)", i, errno); break; }
+#if TARGET_OS_IPHONE
+        if (!heap_file_protection_ok(fd, why, sizeof why)) break;
+#endif
+        if (!i && fstatfs(fd, &fs)) { snprintf(why, sizeof why, "cannot read free disk space (errno %d)", errno); break; }
+        size_t length = g_heap_cap - (size_t)i * chunk;
+        if (length > chunk) length = chunk;
+        if (ftruncate(fd, (off_t)length)) { snprintf(why, sizeof why, "cannot size chunk %d (errno %d)", i, errno); break; }
+        uint8_t *at = g_heap + (size_t)i * chunk;
+        if (mmap(at, length, PROT_NONE, MAP_FIXED | MAP_SHARED, fd, 0) != at) {
+            snprintf(why, sizeof why, "cannot map chunk %d at its guest address (errno %d)", i, errno); break;
+        }
+    }
+    uint64_t free_bytes = fs.f_bavail > 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
+    if (!*why && g_heap_file_min_free && free_bytes < g_heap_file_min_free)
+        snprintf(why, sizeof why, "only %llu MiB free, below DM_GUEST_FILE_MIN_FREE=%llu MiB",
+                 (unsigned long long)(free_bytes >> 20), (unsigned long long)(g_heap_file_min_free >> 20));
+    if (*why) {
+        heap_files_restore_anonymous(made);
+        LOG("[RED] [mem] guest heap remains anonymous: DM_GUEST_FILE: %s", why);
+        return;
+    }
+    g_heap_file_n = count; g_heap_file_chunk = chunk; g_heap_file = 1;
+    atomic_store(&g_heap_file_free, free_bytes);
+    pthread_t thread; int rc = pthread_create(&thread, NULL, heap_file_watch, NULL);
+    if (rc) {
+        heap_files_restore_anonymous(made);
+        LOG("[RED] [mem] guest heap remains anonymous: disk-margin watcher could not start (error %d)", rc);
+        return;
+    }
+    pthread_detach(thread);
+    LOG("[mem] guest heap: %d sparse shared file chunk%s, up to %zu MiB each, at the reserved address; %llu MiB free, %llu MiB runtime margin",
+        count, count == 1 ? "" : "s", g_heap_file_chunk >> 20,
+        (unsigned long long)(free_bytes >> 20), (unsigned long long)(g_heap_file_min_free >> 20));
+}
+
 static void *alias_windows_thread(void *arg);
-static void mem_init(void) {
-    if (g_as) return;
+static void mem_init_once(void) {
     g_as = mmap(NULL, RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) die("reserve guest AS");
     // Fixed partition (all inside the reserved block): alias 2.875 GB, stack 256 MB, heap the remaining 1.625 GB.
@@ -41,9 +250,15 @@ static void mem_init(void) {
     g_stack = g_alias + g_alias_cap; g_stack_cap = DM_GAME_MEM_STACK;
     g_heap  = g_stack + g_stack_cap; g_heap_cap  = RESERVE - (size_t)(g_heap - g_as);
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+    map_guest_heap_file();
     LOG("guest AS %p +%#llx  heap %p alias %p stack %p", g_as, (unsigned long long)RESERVE, g_heap, g_alias, g_stack);
     const char *aw = getenv("DM_ALIAS_WINDOWS");
     if (aw && atoi(aw) > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)atoi(aw))) pthread_detach(th); }
+}
+
+static void mem_init(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, mem_init_once);
 }
 
 // Application memory pool = the 3285 MB the Switch (4 GB model) gives applications. At startup (main+0x1b66160) the game sets the whole total reported by QueryMemoryInfo as the heap, retrying with 2 MB less on failure,
@@ -168,7 +383,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
         else if (size < g_heap_cur) rc = mprotect(g_heap + size, g_heap_cur - size, PROT_NONE);
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
-        else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
+        if (rc) { regs[0] = 0xD401; return 0; }
+        if (g_heap_file && size > g_heap_cur) {
+            // File chunks retain bytes behind PROT_NONE. Fresh sparse pages
+            // already read zero, so clear only the portion opened before.
+            size_t peak = atomic_load(&g_heap_file_peak);
+            size_t old_end = size < peak ? size : peak;
+            if (old_end > g_heap_cur) memset(g_heap + g_heap_cur, 0, old_end - g_heap_cur);
+            if (size > peak) atomic_store(&g_heap_file_peak, size);
+        }
+        if (!g_flag.svc && size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         g_heap_cur = size;
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
     }

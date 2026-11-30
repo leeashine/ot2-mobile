@@ -6,10 +6,12 @@
 // measured on Mac, after per-object dedup Σcharged is 2,139 MiB against phys_footprint 2,111 MiB (+1.3%)
 //   Classes: guest (the whole guest address space block, including the SetHeapSize heap, alias, stacks; data read from RomFS through pread also lands here), code (embedded / loaded module images),
 //         malloc (host heap), gpu (IOAccelerator / IOSurface / Metal tagged regions), stack, file (file mappings), other
+//   File-backed heap telemetry: allocated and dirty file bytes, disk free space, process file I/O/page-ins, and mapped external pages. The heap watcher refreshes expensive page state only every 10 seconds.
 //   The part where charged ≠ phys_footprint (GPU private memory accounted by IOKit is not in any VM region) is listed separately as "unattributed" = footprint − Σcharged.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <TargetConditionals.h>
+#include <stdatomic.h>
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>
 #if TARGET_OS_IPHONE
@@ -18,6 +20,9 @@
 #include "dm.h"
 
 void svc_guest_range(uint8_t **base, size_t *size);
+int svc_guest_file_stats(uint64_t *allocated, uint64_t *dirty, uint64_t *free_bytes,
+                         uint64_t *read_bytes, uint64_t *written_bytes, uint64_t *pageins,
+                         uint64_t *external);
 enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
 static const char *k_cls[NC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other"};
 
@@ -80,20 +85,24 @@ static void sample(FILE *f, double t, id<MTLDevice> dev) {
         a += sz; continue;
     }
     uint64_t sum = 0; for (int c = 0; c < NC; c++) sum += bill[c];
+    uint64_t gf_alloc = 0, gf_dirty = 0, gf_free = 0, gf_read = 0, gf_written = 0, gf_pageins = 0, gf_external = 0;
+    (void)svc_guest_file_stats(&gf_alloc, &gf_dirty, &gf_free, &gf_read, &gf_written, &gf_pageins, &gf_external);
     fprintf(f, "%.0f\t%llu\t%llu\t%llu\t%llu\t%llu\t%lld\t%lld", t, fp >> 20, avail >> 20, (unsigned long long)(dev.currentAllocatedSize >> 20),
             vi.internal >> 20, vi.compressed >> 20, (vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed) >> 20,
             (long long)(vi.limit_bytes_remaining >> 20));
     for (int c = 0; c < NC; c++) fprintf(f, "\t%llu/%llu/%llu", virt[c] >> 20, res[c] >> 20, bill[c] >> 20);
-    fprintf(f, "\t%llu\t%lld\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20);
+    fprintf(f, "\t%llu\t%lld\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20,
+            gf_alloc >> 20, gf_dirty >> 20, gf_free >> 20, gf_read >> 20, gf_written >> 20,
+            (unsigned long long)gf_pageins, gf_external >> 20);
     fflush(f);
 }
 
 static void *memstat_thread(void *p) {
     FILE *f = fopen((const char *)p, "w");
     if (!f) { LOG("memstat: cannot open %s", (const char *)p); return NULL; }
-    fprintf(f, "# unit MiB; kernel accounting internal / compressed / graphics ledger / headroom to the limit; class columns = virtual/resident/charged (deduplicated per object); charged total = Σ private charged; unattributed = phys_footprint − charged total\nseconds\tphys_footprint\tavailable\tmetal_alloc\tinternal\tcompressed\tgraphics\theadroom");
+    fprintf(f, "# unit MiB except guest_file_pageins; kernel accounting internal / compressed / graphics ledger / headroom to the limit; class columns = virtual/resident/charged (deduplicated per object); charged total = Σ private charged; unattributed = phys_footprint − charged total\nseconds\tphys_footprint\tavailable\tmetal_alloc\tinternal\tcompressed\tgraphics\theadroom");
     for (int c = 0; c < NC; c++) fprintf(f, "\t%s", k_cls[c]);
-    fprintf(f, "\tcharged total\tunattributed\n");
+    fprintf(f, "\tcharged total\tunattributed\tguest_file_allocated\tguest_file_dirty\tguest_file_free\tguest_file_read\tguest_file_written\tguest_file_pageins\tguest_file_external\n");
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();   // The same device object as the graphics backend (the system default device singleton)
     uint64_t t0 = now_ns();
     const char *ds = getenv("DM_MEMSTAT_DUMP"); int dump_at = ds ? atoi(ds) : -1;
@@ -102,15 +111,6 @@ static void *memstat_thread(void *p) {
     return NULL;
 }
 
-__attribute__((constructor)) static void memstat_start(void) {
-    const char *p = getenv("DM_MEMSTAT");
-    if (!p || !*p) return;
-    char *path = strdup(p);
-#if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; path = malloc(n); snprintf(path, n, "%s/Documents/%s", getenv("HOME"), p); }   // Relative name → the container's Documents (the container path is not known before launch)
-#endif
-    pthread_t th; pthread_create(&th, NULL, memstat_thread, path); pthread_detach(th);
-}
 
 // ---------- Per-thread CPU: DM_THRCPU=<tsv path>[,interval in seconds (default 10)] (common to Mac / iOS; on iOS a relative name → the container's Documents) ----------
 // Every interval, walk all threads of this process (task_threads), take the thread name and user + system CPU time (ns) from THREAD_EXTENDED_INFO, and difference them by thread id:
@@ -119,7 +119,9 @@ __attribute__((constructor)) static void memstat_start(void) {
 #define THR_MAX 512
 static void *thrcpu_thread(void *p) {
     char path[1024]; int iv = 10; { const char *c = strchr((const char *)p, ','); snprintf(path, sizeof path, "%.*s", c ? (int)(c - (const char *)p) : (int)strlen(p), (const char *)p); if (c) iv = atoi(c + 1); }
-    FILE *f = fopen(path, "w"); if (!f) return NULL;
+    if (iv < 1) iv = 1;
+    FILE *f = fopen(path, "w");
+    if (!f) { LOG("thrcpu: cannot open %s", path); return NULL; }
     fprintf(f, "seconds\tthread ID\tthread name\tCPU%%\n"); fflush(f);
     static uint64_t ids[THR_MAX], last[THR_MAX]; int n = 0; uint64_t t0 = now_ns(), tl = t0;
     for (;;) {
@@ -144,12 +146,41 @@ static void *thrcpu_thread(void *p) {
     }
     return NULL;
 }
-__attribute__((constructor)) static void thrcpu_start(void) {
-    const char *p = getenv("DM_THRCPU");
-    if (!p || !*p) return;
-    char *spec = strdup(p);
+static char *counter_path(const char *value) {
 #if TARGET_OS_IPHONE
-    if (*p != '/') { size_t n = strlen(getenv("HOME")) + strlen(p) + 16; spec = malloc(n); snprintf(spec, n, "%s/Documents/%s", getenv("HOME"), p); }
+    if (*value != '/') {
+        const char *home = getenv("HOME");
+        if (!home || !*home) return NULL;
+        size_t n = strlen(home) + strlen(value) + 16;
+        char *path = malloc(n);
+        if (path) snprintf(path, n, "%s/Documents/%s", home, value);
+        return path;
+    }
 #endif
-    pthread_t th; pthread_create(&th, NULL, thrcpu_thread, spec); pthread_detach(th);
+    return strdup(value);
+}
+
+void dm_memstat_start(void) {
+    static _Atomic int started;
+    if (atomic_exchange(&started, 1)) return;
+    const char *p = getenv("DM_MEMSTAT");
+    if (p && *p) {
+        char *path = counter_path(p); pthread_t th;
+        if (!path) LOG("memstat: cannot resolve %s", p);
+        else {
+            int rc = pthread_create(&th, NULL, memstat_thread, path);
+            if (rc) { LOG("memstat: cannot start (error %d)", rc); free(path); }
+            else pthread_detach(th);
+        }
+    }
+    const char *spec_value = getenv("DM_THRCPU");
+    if (spec_value && *spec_value) {
+        char *spec = counter_path(spec_value); pthread_t th;
+        if (!spec) LOG("thrcpu: cannot resolve %s", spec_value);
+        else {
+            int rc = pthread_create(&th, NULL, thrcpu_thread, spec);
+            if (rc) { LOG("thrcpu: cannot start (error %d)", rc); free(spec); }
+            else pthread_detach(th);
+        }
+    }
 }

@@ -62,6 +62,10 @@ static void *keyrace_thread(void *unused);
 static void host_preload(int argc, char **argv) {
     g_t0_ns = proc_start_mono_ns();
     flags_init();
+    // iOS loads baked and Documents env files before host preload. Start optional
+    // counters here, not in a constructor that runs before that configuration.
+    void dm_memstat_start(void) __attribute__((weak_import));
+    if (dm_memstat_start) dm_memstat_start();   // weak so focused loader fixtures need not link memstat.m
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
     // Time zone: the game converts absolute time to local time along two paths, both ending in the host libc -- nn::time::ToCalendarTime (hle_time.c, localtime_r) and the guest libc's
     // localtime_r / mktime (hle_table.c wires them straight to the host). So only when the host follows the system time zone do the original game's screens (chronicle discovery time etc.) show this machine's time.
